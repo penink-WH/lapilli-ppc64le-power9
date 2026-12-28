@@ -9,6 +9,11 @@
 - Benchmark (6×V100 peer, `basalt-bench -t conv,struct,prose -p 4096 --seed 1`):
   default 40.1/56.0/26.3 tok/s; NUMA-bound 55.5/82.8/53.0 tok/s (~73 token-weighted), prefill 4096 571 tok/s,
   prefill 16384 757 tok/s.
+- GPURanked natural-v1 (community receipt PR #2, `--reasoning-effort low`): c=1 decode 52.92 tok/s,
+  prefill 8K 867.24 / 32K 1,093.08 tok/s, L1_PROD 20/20. `high` was 48.25 tok/s; `none` reached 58.26 tok/s
+  but failed 4/20 quality cases (DQ).
+- Vision fix: pack mmproj is Q8_0; apply `patches/vision-q8-0-bf16.patch` so `Mmproj::open` decodes Q8_0
+  tensors to BF16 (verified image request HTTP 200).
 
 ## Rollback to Strata
 

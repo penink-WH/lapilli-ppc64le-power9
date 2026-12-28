@@ -1,0 +1,101 @@
+diff --git a/include/basalt/vision/mmproj.hpp b/include/basalt/vision/mmproj.hpp
+index 304a182..ad4792e 100644
+--- a/include/basalt/vision/mmproj.hpp
++++ b/include/basalt/vision/mmproj.hpp
+@@ -59,6 +59,7 @@ private:
+     platform::MappedFile mapping_;   ///< the file's view, when `map_` is one
+     bool mapped_ = false;   ///< `map_` is a file mapping (else allocated memory the file was read into)
+     size_t size_ = 0;
++    std::vector<void*> owned_;   ///< decoded Q8_0 tensors (BF16 copies allocated by open)
+     Hparams hp_;
+     std::string projector_;
+     std::map<std::string, TensorRef> tensors_;
+diff --git a/src/vision/mmproj.cpp b/src/vision/mmproj.cpp
+index f06f984..eb9a083 100644
+--- a/src/vision/mmproj.cpp
++++ b/src/vision/mmproj.cpp
+@@ -35,6 +35,35 @@ struct Cursor {
+     }
+ };
+ 
++float fp16_to_fp32(uint16_t h) {
++    const uint32_t sign = (uint32_t) (h & 0x8000u) << 16;
++    uint32_t exp = (h >> 10) & 0x1fu, mant = h & 0x3ffu, bits = 0;
++    if (exp == 0) {
++        if (mant == 0) bits = sign;
++        else {
++            exp = 1;
++            while ((mant & 0x400u) == 0) { mant <<= 1; --exp; }
++            mant &= 0x3ffu;
++            bits = sign | ((exp + 127 - 15) << 23) | (mant << 13);
++        }
++    } else if (exp == 31) {
++        bits = sign | 0x7f800000u | (mant << 13);
++    } else {
++        bits = sign | ((exp + 127 - 15) << 23) | (mant << 13);
++    }
++    float f = 0.f;
++    std::memcpy(&f, &bits, 4);
++    return f;
++}
++
++uint16_t fp32_to_bf16(float v) {
++    uint32_t u = 0;
++    std::memcpy(&u, &v, 4);
++    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t) ((u >> 16) | 0x0040u);
++    const uint32_t lsb = (u >> 16) & 1u;
++    return (uint16_t) ((u + 0x7fffu + lsb) >> 16);
++}
++
+ size_t scalar_size(uint32_t t) {
+     switch (t) {
+         case 0: case 1: case 7: return 1;
+@@ -98,6 +127,8 @@ Value read_value(Cursor& c, uint32_t t, int depth = 0) {
+ }  // namespace
+ 
+ void Mmproj::release() {
++    for (void* p : owned_) std::free(p);
++    owned_.clear();
+     if (map_ && !mapped_) basalt::platform::free_aligned(map_);
+     mapping_.reset();
+     mapped_ = false;
+@@ -265,13 +296,37 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
+         r.name = t.name;
+         r.type = t.type;
+         r.ne = t.ne;
+-        const size_t esz = t.type == 0 ? 4 : (t.type == 1 || t.type == 30) ? 2 : 0;
+-        if (esz == 0) return fail("tensor " + t.name + " has an unsupported type " + std::to_string(t.type));
+         uint64_t elems = 1;
+         for (int64_t d : r.ne) {
+             if (d <= 0 || (uint64_t) d > UINT64_MAX / elems) return fail("tensor " + t.name + " has invalid dimensions");
+             elems *= (uint64_t) d;
+         }
++        // Q8_0 (ggml type 8): 32 values as one fp16 scale and 32 int8 codes.  The encoders read BF16 matrices, so decode
++        // such tensors once here into an owned BF16 buffer (3.76 bytes a value in the file, 2 in memory more than Q8_0).
++        if (t.type == 8) {
++            if (elems % 32 != 0) return fail("tensor " + t.name + " has a Q8_0 row that is not a multiple of 32");
++            const uint64_t raw = elems / 32 * 34;
++            if (t.off > avail || raw > avail - t.off) return fail("tensor " + t.name + " runs past the end of the file");
++            if (elems > SIZE_MAX / 2) return fail("tensor " + t.name + " is too large");
++            uint16_t* dst = (uint16_t*) std::malloc((size_t) elems * 2);
++            if (!dst) return fail("out of memory decoding tensor " + t.name);
++            owned_.push_back(dst);
++            const uint8_t* src = base + data0 + (size_t) t.off;
++            for (uint64_t i = 0; i < elems; i += 32) {
++                uint16_t hbits = 0;
++                std::memcpy(&hbits, src, 2);
++                const float d = fp16_to_fp32(hbits);
++                for (int k = 0; k < 32; ++k) dst[i + (uint64_t) k] = fp32_to_bf16(d * (float) (int8_t) src[2 + k]);
++                src += 34;
++            }
++            r.type = 30;
++            r.bytes = (size_t) (elems * 2);
++            r.data = dst;
++            tensors_[t.name] = std::move(r);
++            continue;
++        }
++        const size_t esz = t.type == 0 ? 4 : (t.type == 1 || t.type == 30) ? 2 : 0;
++        if (esz == 0) return fail("tensor " + t.name + " has an unsupported type " + std::to_string(t.type));
+         if (elems > avail / esz) return fail("tensor " + t.name + " runs past the end of the file");
+         r.bytes = (size_t) (elems * esz);
+         if (t.off > avail || (uint64_t) r.bytes > avail - t.off)

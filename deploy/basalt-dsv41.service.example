@@ -14,7 +14,7 @@ LimitNOFILE=65535
 LimitSTACK=268435456
 WorkingDirectory=/home/lapilli-src
 Environment=PATH=/home/lapilli-src/bin:/home/basalt-env/env/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=/usr/bin/numactl --interleave=0,8 --cpunodebind=0,8 /home/basalt-env/env/bin/python -m serve.server --model /home/models/DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt --alias deepseek-v4.1-flash-1214-abl --host 0.0.0.0 --port 47832 --engine-bin /home/lapilli-src/bin/basalt --vision-exe /home/lapilli-src/bin/basalt-vision --gpu 0,1,2,3,4,5 --gpu-mode peer --max-context 262144 --vision dynamic --reasoning-effort high --reasoning-budget-tokens 8192 --temperature 0.5 --no-update-check
+ExecStart=/usr/bin/numactl --interleave=0,8 --cpunodebind=0,8 /home/basalt-env/env/bin/python -m serve.server --model /home/models/DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt --alias deepseek-v4.1-flash-1214-abl --host 0.0.0.0 --port 47832 --engine-bin /home/lapilli-src/bin/basalt --vision-exe /home/lapilli-src/bin/basalt-vision --gpu 0,1,2,3,4,5 --gpu-mode peer --max-context 262144 --vision dynamic --reasoning-effort low --reasoning-budget-tokens 8192 --temperature 0.5 --no-update-check
 Restart=on-failure
 RestartSec=10
 StandardOutput=journal

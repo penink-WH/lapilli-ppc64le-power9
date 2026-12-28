@@ -1,0 +1,43 @@
+cff-version: 1.2.0
+message: "If you use this port, patch, benchmark data, or report, please cite it as below."
+title: "Lapilli/Basalt ppc64le (IBM POWER9) port and AC922 6xV100 DeepSeek-V4.1-Flash-1214 benchmarks"
+type: software
+version: "1.0.0"
+date-released: 2026-12-29
+license: MIT
+repository-code: "https://github.com/penink-WH/lapilli-ppc64le-power9"
+url: "https://github.com/penink-WH/lapilli-ppc64le-power9"
+abstract: >-
+  Community port of Lapilli/Basalt v0.17 (Basalt 0.10.0) to IBM POWER9 (ppc64le) with CUDA 12.4
+  compatibility, POWER9 VSX multi-token IQ expert kernels, six-card V100 peer support, NUMA tuning,
+  a Q8_0 vision projector fix, and reproducible benchmark evidence for running the 763B-parameter
+  DeepSeek-V4.1-Flash-1214 model (Unsloth UD-IQ1_M) on an IBM AC922 with 6x Tesla V100-SXM2-16GB.
+authors:
+  - name: "penink-WH"
+    alias: "penink-WH"
+keywords:
+  - ppc64le
+  - POWER9
+  - IBM AC922
+  - Tesla V100
+  - DeepSeek-V4.1-Flash-1214
+  - Basalt
+  - Lapilli
+  - LLM inference
+  - CUDA
+references:
+  - type: software
+    title: "Lapilli v100"
+    authors:
+      - name: "chris83-dev"
+    repository: "https://github.com/chris83-dev/lapilli-v100"
+  - type: software
+    title: "Basalt"
+    authors:
+      - name: "Jesús Gulfo"
+    repository: "https://github.com/jesdga95/basalt"
+  - type: software
+    title: "Strata"
+    authors:
+      - name: "Niko1221"
+    repository: "https://github.com/Niko1221/Strata"

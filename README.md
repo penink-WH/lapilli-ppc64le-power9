@@ -1,55 +1,98 @@
-# Lapilli on IBM POWER9 (ppc64le) — 6×V100-16GB AC922 port
+# 763B MoE LLM on IBM POWER9 + 6×V100-16GB — Lapilli/Basalt ppc64le port
 
-This repository contains a community port of [Lapilli v100](https://github.com/chris83-dev/lapilli-v100)
-(Basalt 0.10.0 for V100) to **ppc64le / IBM POWER9**, plus the benchmark evidence, a technical report,
-a ready-to-apply patch, and deployment notes for running **DeepSeek-V4.1-Flash-1214** (`Unsloth UD-IQ1_M`)
-on an IBM Power System AC922 with six Tesla V100-SXM2-16GB cards.
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Platform: ppc64le](https://img.shields.io/badge/platform-ppc64le%20%2F%20POWER9-blue.svg)](#)
+[![GPU: 6× V100-16GB](https://img.shields.io/badge/GPU-6%C3%97%20Tesla%20V100--SXM2--16GB-76b900.svg)](#)
+[![Model: DeepSeek-V4.1-Flash-1214](https://img.shields.io/badge/model-DeepSeek--V4.1--Flash--1214%20(763B)-purple.svg)](#)
+[![GPURanked: PR #2](https://img.shields.io/badge/GPURanked-community%20receipt%20PR%20%232-orange.svg)](https://github.com/GPURanked/recipes/pull/2)
 
-- **Report:** [REPORT.md](REPORT.md)
-- **Patch:** [patches/lapilli-ppc64le.patch](patches/lapilli-ppc64le.patch) (against `1c40dc3`, v0.17)
-- **Raw benchmark files:** [benchmarks/](benchmarks/)
-- **Deployment example:** [deploy/](deploy/)
-- **Credits / references:** [REPORT.md#credits-and-references](REPORT.md#credits-and-references)
+> **TL;DR:** We ported the Basalt/Lapilli V100 inference engine to **IBM POWER9 (ppc64le)** and ran
+> **DeepSeek-V4.1-Flash-1214 (763B parameters, Unsloth UD-IQ1_M)** on a used **IBM Power System AC922**
+> with **6× Tesla V100-SXM2-16GB (96 GB total GPU memory)** — no modern GPUs, no cloud.
+> On the 6-GPU peer layout with the right NUMA placement: **55.5 / 82.8 / 53.0 tok/s decode**
+> (conversation / structured / prose; token-weighted **~73 tok/s**), **571 tok/s prefill @4K**,
+> **757 tok/s prefill @16K**. Under GPURanked's fixed natural-v1 benchmark: **52.92 tok/s c=1 decode**,
+> **867 tok/s prefill @8K**, **1,093 tok/s prefill @32K**, quality gate **L1_PROD 20/20**.
 
-## Headline results
+📌 **If this report or patch helps you, please ⭐ star this repo** — it helps other POWER9/V100 and
+budget-local-LLM people find it. [Report](REPORT.md) · [Patch](patches/lapilli-ppc64le.patch) ·
+[Raw benchmarks](benchmarks/) · [GPURanked submission](https://github.com/GPURanked/recipes/pull/2)
 
-Hardware: IBM AC922, 2×POWER9 22-core (SMT4, 44 cores / 176 threads), 6×Tesla V100-SXM2-16GB,
-213 GiB RAM, AlmaLinux 8.10 ppc64le, CUDA 12.4.131, GCC 13.3.1.
-Model: `DeepSeek-V4.1-Flash-1214-UD-IQ1_M` (Unsloth) + Q8_0 DSpark + Q8_0 mmproj, converted to a
-241.7 GiB `.basalt` pack.
+![Lapilli ppc64le / AC922 6×V100 banner](assets/social-preview.png)
 
-`basalt-bench`, 6×V100 `--gpu-mode peer`, `-t conv,struct,prose -p 4096 --seed 1`:
+---
+
+## Results at a glance
+
+**Hardware:** IBM Power System AC922 — 2× POWER9 22-core SMT4 (44 cores / 176 hardware threads),
+126 GB host DRAM (213 GiB visible with GPU NUMA nodes), 6× Tesla V100-SXM2-16GB (96 GB total),
+AlmaLinux 8.10 ppc64le, CUDA 12.4.131 (the last ppc64le CUDA toolkit), driver 550.54.15, GCC 13.3.1.
+
+**Model:** [`DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)
+(763.2B total parameters, 40 layers, 384 routed experts + 1 shared, top-6 routing) via
+[Unsloth `UD-IQ1_M`](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF) → 241.7 GiB `.basalt`
+pack + Q8_0 DSpark drafter + vision projector.
+
+### 1) `basalt-bench` (mixed task suite; `-t conv,struct,prose -p 4096 --seed 1`)
 
 | Configuration | conv (tok/s) | struct (tok/s) | prose (tok/s) | token-weighted | prefill 4096 (tok/s) |
 |---|---:|---:|---:|---:|---:|
 | No NUMA binding (default) | 40.1 | 56.0 | 26.3 | ~48 | 267 |
 | `numactl --interleave=0,8 --cpunodebind=0,8` | **55.5** | **82.8** | **53.0** | **~73** | **571** |
-| prefill 16384 (same run) | — | — | — | — | **757** |
+| prefill 16384 (same NUMA run) | — | — | — | — | **757** |
 
-**Prefill note:** the previous Strata engine on this machine measured ~1,338 tok/s prefill (11k prompt) and ~2,448 tok/s (44k prompt) on an earlier GSQ pack; those are Strata numbers, not Lapilli's. This Lapilli port measures 571 tok/s at 4096 tokens and 757 tok/s at 16384 tokens — a known prefill regression, explained in [REPORT.md](REPORT.md#1-executive-summary). The next optimization is to port Strata's CPU prompt-expert offload to Lapilli (its long-chunk path currently stages RAM experts to GPUs over PCIe).
+### 2) GPURanked natural-v1 (reproducible community receipt, PR #2)
 
-The largest single gain was **NUMA placement**: the AC922 exposes 8 NUMA nodes (CPU nodes 0 and 8, plus six
-memory-only nodes 250–255 at distance 80). Interleaving allocations across the two CPU nodes and binding
-compute to them gave roughly **1.5–2×** across decode/prefill.
+| Metric | Value |
+|---|---:|
+| c=1 single-stream decode | **52.92 tok/s** |
+| c=8 aggregate decode (single-slot server; queued) | 31.06 tok/s |
+| Cold prefill 8K | **867.24 tok/s** |
+| Cold prefill 32K | **1,093.08 tok/s** |
+| Peak VRAM / mean GPU power | 86,058 MiB / 550.65 W |
+| Public quality gate | **L1_PROD · 20/20** |
 
-## What is in the patch
+`--reasoning-effort low` was chosen over `high` (48.25 tok/s) and `none` (58.26 tok/s but 16/20 → DQ).
+**The two tables are different workloads and must not be mixed:** GPURanked natural-v1 is a fixed
+four-domain, 256-token cold prompt benchmark; `basalt-bench` is our separate task suite. Raw JSON for both
+is in [`benchmarks/`](benchmarks/) and [`public/receipts/`](https://github.com/GPURanked/recipes/pull/2).
 
-1. ppc64le build support: `cmake/ppc64.cmake`, `BASALT_PPC64`, CUDA 12.4 on ppc64le, `platform.cmake` Threads.
-2. `include/basalt/platform/compiler.hpp`: `kPpc64`, POWER9 primitives (`lwsync`, yield hint, fp16 rounding).
-3. `src/kernels/cpu/ggml/ggml_cpu_dots_ppc.cpp`: scalar/VSX ggml trait table for IQ/K-quant/MXFP4/NVFP4/MXFP8
-   and scalar MXFP8 `prep`/`rows`; `ggml_cpu_dispatch.cpp` ppc branch.
-4. `src/kernels/cpu/ppc_mt.cpp` + `ppc_mt.hpp`: POWER9 VSX **multi-token** IQ row kernels for
-   `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S` (Q8_K activations), hooked into `native_expert.cpp`
-   for gate/up and down rows. The first three are ported from Strata's `ppc_dot_mt_table`; the last two
-   are adapted from its generic VSX single-token dots.
-   CPU unit test at 64 rows × 8 tokens: **2.11× / 3.52× / 13.48× / 2.45× / 2.36×** vs 8 single-token calls
-   (bitwise equal except IQ1_M at 1.65e-5 max relative difference due to float accumulation order).
-5. Vision scalar fallback (`src/vision/gemm_cpu_ppc.cpp`), CUDA 12.4 compatibility header
-   (`include/basalt/core/cuda_compat.hpp`), ppc CPU name parsing, converter support for a standalone
-   Engram GGUF shard, and `kMaxSecondCards = 5` in `deepseek41/model.hpp` to allow 6 cards
-   (main + 5 peers).
+### 3) Why the prefill numbers jump on long prompts
+- **DeepSeek prompt-skip (default on):** only rows within 2,668 positions of the read's end run all 40
+  layers; earlier rows stop at layer 20 (equivalent math, different rounding). At 32K, ~91% of rows run
+  half the layers, so GPURanked 32K reports 1,093 tok/s vs 867 tok/s at 8K.
+- **Workload matters:** GPURanked's fixed field-journal prompt is more repetitive and more
+  expert-cache friendly than `basalt-bench`'s diverse prompts. The number is real for that workload, not
+  a universal deep-prefill rate.
 
-## Apply and build
+The largest single speedup was not a kernel: **NUMA placement**. The AC922 exposes CPU nodes 0 and 8
+(distances 10 local / 40 cross-socket) plus six memory-only GPU NUMA nodes 250–255 at distance 80.
+`numactl --interleave=0,8 --cpunodebind=0,8` gave roughly **1.5–2×** across decode/prefill.
+
+---
+
+## What was built
+
+- **ppc64le build support** (`cmake/ppc64.cmake`, `BASALT_PPC64`, CUDA 12.4 acceptance, Threads link,
+  `cudaGetDriverEntryPointByVersion` compatibility shim via `basalt_cudaGetDriverEntryPointByVersion`).
+- **POWER9 VSX CPU kernels** (`ggml_cpu_dots_ppc.cpp`, `ppc_mt.cpp`/`ppc_mt.hpp`): scalar/VSX ggml dots
+  for IQ/K-quant/MXFP4/NVFP4/MXFP8 and **multi-token** IQ row kernels for IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS,
+  IQ2_S (ported/extended from Strata's `ppc_dot_mt_table`); hooked into `native_expert.cpp`.
+  Microbenchmark at 64 rows × 8 tokens: **2.11× / 3.52× / 13.48× / 2.45× / 2.36×** vs 8 single-token calls
+  (bitwise equal except IQ1_M 1.65e-5 max relative diff from float accumulation order).
+- **Six-card support:** `kMaxSecondCards = 5` in `deepseek41/model.hpp` (main card + 5 peers); all 6 V100s
+  work in peer mode with host-RAM expert tier (63.5 GiB) + 131.9 GiB loaded model.
+- **Vision on AC922:** scalar ppc vision GEMM fallback; and a Q8_0→BF16 decode path in
+  `src/vision/mmproj.cpp` so a Q8_0 projector GGUF loads in the vision encoder (verified with a real image
+  request: model answered `Red`, HTTP 200).
+- **Converter / deployment:** standalone Engram sidecar support, micromamba Python 3.12 env for ppc64le
+  (no cp313/uv wheels), systemd unit with NUMA binding; verified `/health`, `/v1/models`, streaming and
+  non-streaming chat, OpenAI tool calls, and vision.
+
+See [`REPORT.md`](REPORT.md) for the full 170-line technical report, measurements, and reproducibility
+details.
+
+## Apply, build, serve
 
 ```sh
 git clone https://github.com/chris83-dev/lapilli-v100 lapilli
@@ -64,26 +107,64 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
 ninja -C build -j 32
 ```
 
-Python 3.12 environment for the server (ppc64le has no uv wheels; micromamba works):
-
 ```sh
-curl -Ls https://micro.mamba.pm/api/micromamba/linux-ppc64le/latest | tar -xj -C /opt/micromamba bin/micromamba
+# Python 3.12 server env via micromamba (ppc64le has no uv wheels)
 /opt/micromamba/bin/micromamba create -y -p /home/basalt-env/env -c conda-forge \
   python=3.12 numpy pillow jinja2 psutil pypdf pyyaml regex tqdm markupsafe
-```
 
-Serve (note the NUMA binding):
-
-```sh
 numactl --interleave=0,8 --cpunodebind=0,8 \
   /home/basalt-env/env/bin/python -m serve.server \
   --model DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt \
   --gpu 0,1,2,3,4,5 --gpu-mode peer --max-context 262144 \
-  --vision dynamic --reasoning-effort high --reasoning-budget-tokens 8192 \
+  --vision dynamic --reasoning-effort low --reasoning-budget-tokens 8192 \
   --host 0.0.0.0 --port 47832
 ```
+
+The vision Q8_0 fix is a separate small patch: [`patches/vision-q8-0-bf16.patch`](patches/vision-q8-0-bf16.patch).
+
+## Honest status and roadmap
+
+- **This is a fork, not upstream**: upstream Lapilli cannot test POWER9 hardware; our patch stays in this
+  community repo. Upstream review: [chris83-dev/lapilli-v100#55](https://github.com/chris83-dev/lapilli-v100/issues/55).
+- **We tested prompt CPU offload and rejected it:** forcing the RAM-tier experts onto the 44 POWER9 cores
+  dropped prefill 4096 to 56 tok/s (vs 571 with V100 staging) because ~half the experts are RAM-tier in
+  the 6-card layout; the change was reverted.
+- **Read-only study of Strata and upstream v0.18:** Strata's fast prefill comes from 6-GPU layer-split +
+  ~98% hot-expert VRAM hits + busy-expert FP16 tensor-core GEMMs + CPU only for ~1% tail; its old
+  CPU-prompt-offload path only works with that tiny tail. Lapilli v0.18 brings DeepSeek peer-return sums
+  and `ds_x_first` (545→719 tok/s prefill on 2×V100 Coder; +8–24% from sums alone), and our patch applies
+  to v0.18 except one `q8_gemm.cu` hunk + one new `mx8_dense.cu` compat call. Rebase/benchmark is the next
+  concrete step.
+- **On this exact AC922 + 6×V100 + DeepSeek-V4.1-Flash-1214 configuration, this is currently the fastest
+  published decode we know of**; it is **not** the world's fastest decode overall (Blackwell/H100/B200
+  setups reach hundreds of tok/s on this model family). GPURanked submission is a community receipt pending
+  review; no GWR certification is claimed.
+
+## 繁體中文摘要
+
+把開源的 Lapilli/Basalt V100 推論引擎移植到 **IBM POWER9（ppc64le）**，在 **IBM Power System AC922＋6 張
+Tesla V100-SXM2-16GB（共 96GB VRAM）** 上跑 **DeepSeek-V4.1-Flash-1214（763B 參數，Unsloth UD-IQ1_M）**：
+
+- `basalt-bench`：conv **55.5**、struct **82.8**、prose **53.0** tok/s，token 加權 **~73 tok/s**；
+  prefill 4096 **571 tok/s**、16384 **757 tok/s**
+- GPURanked natural-v1：c=1 decode **52.92 tok/s**、prefill 8K **867** / 32K **1,093 tok/s**、
+  品質 **L1_PROD 20/20**（[PR #2](https://github.com/GPURanked/recipes/pull/2)）
+- 關鍵工作：ppc64le／CUDA 12.4 建置、POWER9 VSX 多 token IQ kernel、6 卡 peer 模式、
+  **NUMA 綁定是本機最大加速關鍵（約 1.5–2×）**、Q8_0 vision projector 解碼修正、完整 benchmark 與可套用 patch
+- 注意：GPURanked 與 `basalt-bench` 是不同 workload，不可混用；prefill 長 prompt 會因 DeepSeek prompt-skip
+  而更高。這不是「全世界最快 decode」，是「AC922＋6×V100＋這個模型量級」目前已知最快的公開實測。
+
+**如果這份報告幫到你，請幫這個 repo 按一顆 ⭐，謝謝！**
+
+## Share / feedback
+
+- Found a bug or know a faster configuration on this hardware? Open an issue or PR — raw JSON and patches
+  are welcome.
+- Upstream projects: [chris83-dev/lapilli-v100](https://github.com/chris83-dev/lapilli-v100) ·
+  [jesdga95/basalt](https://github.com/jesdga95/basalt) · [Niko1221/Strata](https://github.com/Niko1221/Strata)
+- GPURanked recipe: [GPURanked/recipes PR #2](https://github.com/GPURanked/recipes/pull/2)
 
 ## License and credits
 
 MIT (see [LICENSE](LICENSE)). This is an unofficial community port; no support is promised.
-All upstream work and data referenced here are credited in the report.
+All upstream work and data are credited in [`REPORT.md#credits-and-references`](REPORT.md#credits-and-references).
