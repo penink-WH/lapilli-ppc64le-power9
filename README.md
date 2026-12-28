@@ -26,6 +26,8 @@ Model: `DeepSeek-V4.1-Flash-1214-UD-IQ1_M` (Unsloth) + Q8_0 DSpark + Q8_0 mmproj
 | `numactl --interleave=0,8 --cpunodebind=0,8` | **55.5** | **82.8** | **53.0** | **~73** | **571** |
 | prefill 16384 (same run) | — | — | — | — | **757** |
 
+**Prefill note:** the previous Strata engine on this machine measured ~1,338 tok/s prefill (11k prompt) and ~2,448 tok/s (44k prompt) on an earlier GSQ pack; those are Strata numbers, not Lapilli's. This Lapilli port measures 571 tok/s at 4096 tokens and 757 tok/s at 16384 tokens — a known prefill regression, explained in [REPORT.md](REPORT.md#1-executive-summary). The next optimization is to port Strata's CPU prompt-expert offload to Lapilli (its long-chunk path currently stages RAM experts to GPUs over PCIe).
+
 The largest single gain was **NUMA placement**: the AC922 exposes 8 NUMA nodes (CPU nodes 0 and 8, plus six
 memory-only nodes 250–255 at distance 80). Interleaving allocations across the two CPU nodes and binding
 compute to them gave roughly **1.5–2×** across decode/prefill.
