@@ -152,6 +152,18 @@ This port would not exist without the following projects and authors. All links 
 
 The Lapilli README also credits **ninfer-v100-fast** (ddominet, after geoffwatts' ninfer-v100 and Neroued's ninfer), **NInfer** (ashalliants, after Neroued), **speech.cpp** (nyosegawa), **Pocket TTS** (Kyutai), **Cohere Labs** (Cohere Transcribe 2.0), **Qwen team** (Qwen3-TTS), **Silero VAD** (snakers4), **Smart Turn** (Pipecat), **3D-Speaker** (CAM++), **PolyAI / Google / Vineel Pratap / Rostislav Kolobov / Karol J. Piczak** for datasets, **z-lab**, **incoai**, **leejet**, **QuantStack**, **city96**, **mradermacher**, **lightx2v** and **jesdga** for packs/GGUF files, and the model authors (Qwen, Google, DeepSeek, Tencent, Thinking Machines Lab, RadixArk, badtheorylabs, Wan-AI, Lightricks). See [Lapilli's Credits section](https://github.com/chris83-dev/lapilli-v100#credits-and-license) for the full wording and commit references.
 
+### Prior AC922 / Qwen3.8-Flash-Next ecosystem acknowledgements
+
+The earlier AC922 (POWER9 + V100) deployment work that preceded this port also relied on these public projects/authors; they are credited here as part of the AC922 ecosystem:
+
+- **llama.cpp-v100 fork** — [1115714829/llama.cpp-v100](https://github.com/1115714829/llama.cpp-v100): earlier V100/AC922 fork work.
+- **Project Maya** — [mw00/project-maya](https://github.com/mw00/project-maya) by mw00 / Peasant Smith.
+- **orcarouter** — [Qwen3.8-Flash-Next-Uncensored](https://huggingface.co/orcarouter/Qwen3.8-Flash-Next-Uncensored) (uncensored BF16 model release).
+- **NeosQ** — [Qwen3.8-Flash-Next-Uncensored-UD-Q4_K_XL](https://huggingface.co/NeosQ/Qwen3.8-Flash-Next-Uncensored-UD-Q4_K_XL) (uncensored quantization).
+- **Unsloth** — [unslothai/unsloth](https://github.com/unslothai/unsloth) and [unsloth/Qwen3.8-Flash-Next-GGUF](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF): official GGUF/MTP files and earlier AC922 model ecosystem; Daniel Han and Michael Han.
+- **htdohk** — [htdohk on Hugging Face](https://huggingface.co/htdohk): shared MTP GGUF source for the earlier Qwen3.8-Flash-Next deployment.
+- **Niko1221 / Strata** — see above; both the earlier AC922 Qwen deployment and this Lapilli port use Strata's POWER9 VSX work.
+
 ### Tools used for verification
 
 - **DeepSeek Harness** (`dsh`) for real-client compatibility checks (OpenAI-compatible endpoint on port 47832 via local tunnel).
