@@ -203,6 +203,7 @@ The earlier AC922 (POWER9 + V100) deployment work that preceded this port also r
   - NVLink2 P2P (`BASALT_PEER_NO_P2P=0`): **30/30 ordered pairs enabled** after the integrity probe (P2P is correct on AC922 V100 NVLink2), quality 20/20, c1 65.99 vs 69.81 — no single-stream gain because DeepSeek peer rows use mapped host staging; P2P helps only prefill/feature paths.
   - Per-island NUMA (`experiments/numa-islands-experiment.patch`, `BASALT_NUMA_ISLANDS=1`): `NUMA islands: RAM tier layers bound 40, failed 0 (node0 19, node8 21)`, quality 20/20, but c1 65.26, c4 29.03, c8 31.81 — slower because the global CPU pool crosses nodes; a full fix needs per-socket CPU pools and per-node peer/main staging.
   - `--draft-experts 64` on top of the best config: start fails, `CUDA0 KV pool cannot back the first position (0 bytes available, 35651584 needed)`.
+  - `--expert-cache 480` on top of the best config: start refused, `--expert-cache 480: only 10 per layer fit (1.90 GiB free, 0 MiB reserve); use a smaller value or auto` (auto already fills the copy tier to the limit the KV/prompt headroom allows).
   - Lossless bundle `--exp dspark_moe_grouped=1 --suffix-draft 2 --pool-workers 88` on rp010: c1 61.15 vs 62.68 (not kept as a bundle); `--route-tail-skip 5` on rp010: 61.38 vs 62.68.
 - **Honest scope**: 69.81 tok/s is the fastest single-stream result we measured on this AC922 + 6×V100-16GB + DeepSeek-V4.1-Flash-1214 with GPURanked natural-v1, and it uses disclosed lossy routing flags; it is not the world's fastest decode overall and is not a GWR-certified record.
 
