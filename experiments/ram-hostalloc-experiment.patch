@@ -1,0 +1,86 @@
+diff --git a/include/basalt/core/ram_load.hpp b/include/basalt/core/ram_load.hpp
+index 155bb1737..22a53f1cc 100644
+--- a/include/basalt/core/ram_load.hpp
++++ b/include/basalt/core/ram_load.hpp
+@@ -58,12 +58,14 @@ public:
+     uint8_t* data() const { return data_; }
+     uint64_t bytes() const { return bytes_; }
+     uint64_t capacity() const { return capacity_; }
+-    bool allocation_pinned() const { return allocation_pinned_; }
++    bool allocation_pinned() const { return allocation_pinned_ || cuda_host_; }
++    bool cuda_host_allocated() const { return cuda_host_; }
+     bool vmm_capped() const { return vmm_capped_; }
+ private:
+     uint8_t* data_ = nullptr;
+     uint64_t bytes_ = 0, capacity_ = 0;
+     bool allocation_pinned_ = false;
++    bool cuda_host_ = false;
+     bool vmm_capped_ = false;
+     bool vmm_shared_ = false;
+     int vmm_device_ = -1;
+diff --git a/src/core/ram_load.cpp b/src/core/ram_load.cpp
+index 3381e0e2d..1644705a9 100644
+--- a/src/core/ram_load.cpp
++++ b/src/core/ram_load.cpp
+@@ -403,6 +403,7 @@ RamAllocation& RamAllocation::operator=(RamAllocation&& other) noexcept {
+     bytes_ = std::exchange(other.bytes_, 0);
+     capacity_ = std::exchange(other.capacity_, 0);
+     allocation_pinned_ = std::exchange(other.allocation_pinned_, false);
++    cuda_host_ = std::exchange(other.cuda_host_, false);
+     vmm_capped_ = std::exchange(other.vmm_capped_, false);
+     vmm_shared_ = std::exchange(other.vmm_shared_, false);
+     vmm_device_ = std::exchange(other.vmm_device_, -1);
+@@ -413,6 +414,27 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
+     reset();
+     if (!bytes) return true;
+     if (bytes > SIZE_MAX - ((2ull << 20) - 1)) return false;
++    if (pin) {
++        static const bool host_alloc = [] {
++            const char* e = std::getenv("BASALT_RAM_HOSTALLOC");
++            return e && e[0] == '1' && e[1] == 0;
++        }();
++        if (host_alloc) {
++            void* p = nullptr;
++            const size_t want = (size_t) ram_padded(bytes);
++            if (cudaHostAlloc(&p, want, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess) {
++                data_ = (uint8_t*) p;
++                capacity_ = want;
++                bytes_ = bytes;
++                allocation_pinned_ = true;
++                cuda_host_ = true;
++                return true;
++            }
++            (void) cudaGetLastError();
++            basalt::log::warn("RAM allocation", "cudaHostAlloc of %.2f GiB failed; falling back to pageable + cudaHostRegister",
++                              (double) want / 1073741824.0);
++        }
++    }
+     if constexpr (platform::kPreferHostVmm) {
+         if (pin && vmm::host_granularity() > 0) {
+             std::lock_guard<std::mutex> lk(g_host_vmm_mu);
+@@ -608,6 +630,17 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
+ }
+ 
+ void RamAllocation::reset() {
++    if (cuda_host_) {
++        if (cudaFreeHost(data_) != cudaSuccess) (void) cudaGetLastError();
++        data_ = nullptr;
++        bytes_ = capacity_ = 0;
++        allocation_pinned_ = false;
++        cuda_host_ = false;
++        vmm_capped_ = false;
++        vmm_shared_ = false;
++        vmm_device_ = -1;
++        return;
++    }
+     if (allocation_pinned_) {
+         vmm::free_host(data_, capacity_);
+         std::lock_guard<std::mutex> lk(g_host_vmm_mu);
+@@ -629,6 +662,7 @@ void RamAllocation::reset() {
+     data_ = nullptr;
+     bytes_ = capacity_ = 0;
+     allocation_pinned_ = false;
++    cuda_host_ = false;
+     vmm_capped_ = false;
+     vmm_shared_ = false;
+     vmm_device_ = -1;

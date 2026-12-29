@@ -1,0 +1,200 @@
+diff --git a/include/basalt/core/card_link.hpp b/include/basalt/core/card_link.hpp
+index a16e2d437..9dd15f214 100644
+--- a/include/basalt/core/card_link.hpp
++++ b/include/basalt/core/card_link.hpp
+@@ -39,4 +39,7 @@ double probe_h2d_gbps(std::string* samples = nullptr);
+ /// Bytes free on `device` now; 0 when it cannot be read.
+ uint64_t card_free_bytes(int device);
+ 
++/// (Lapilli ppc64le) NUMA node of CUDA device `device` from sysfs (PCI numa_node); -1 when unknown or not Linux.
++int device_numa_node(int device);
++
+ }  // namespace basalt::core
+diff --git a/include/basalt/platform/memory.hpp b/include/basalt/platform/memory.hpp
+index a8d861c3e..b9d938ce7 100644
+--- a/include/basalt/platform/memory.hpp
++++ b/include/basalt/platform/memory.hpp
+@@ -50,6 +50,10 @@ void advise_hugepages(void* p, uint64_t bytes);
+ /// Windows).
+ void advise_no_hugepages(void* p, uint64_t bytes);
+ 
++/// (Lapilli ppc64le) Bind [p, p + bytes) to one NUMA node (MPOL_BIND via mbind). `move_pages` migrates what is
++/// already faulted (MPOL_MF_MOVE). Returns false where the kernel call is unavailable or refused. Linux only.
++bool numa_bind_range(void* p, uint64_t bytes, int node, bool move_pages = false);
++
+ /// Whether a block of 2 MiB or more can ask for transparent huge pages here: Linux with the kernel's mode "always" or
+ /// "madvise". Never on Windows or macOS, or with the mode "never". Read once, so the answer is the same for the life of the
+ /// process: a caller may choose how to allocate by it and release the same way.
+diff --git a/src/core/card_link.cpp b/src/core/card_link.cpp
+index 426fbea0b..366facf94 100644
+--- a/src/core/card_link.cpp
++++ b/src/core/card_link.cpp
+@@ -365,6 +365,29 @@ int enable_peer_access(int n, int& tried) {
+ // and the low figure then sizes the whole session.  Rounds repeat while a round's
+ // best moves by more than a tenth either way (rising: still stepping up; falling: a disturbed copy). A plateau counts
+ // only after a second of rounds: a link resting at its low speed looks flat for the first rounds, and 16 rounds cap the cost.
++int device_numa_node(int device) {
++#if defined(__linux__)
++    char bus[32] = {};
++    if (cudaDeviceGetPCIBusId(bus, (int) sizeof bus, device) != cudaSuccess) {
++        (void) cudaGetLastError();
++        return -1;
++    }
++    for (char* c = bus; *c; ++c)
++        if (*c >= 'A' && *c <= 'F') *c = (char) (*c - 'A' + 'a');
++    char path[160];
++    std::snprintf(path, sizeof path, "/sys/bus/pci/devices/%s/numa_node", bus);
++    std::FILE* f = std::fopen(path, "r");
++    if (f == nullptr) return -1;
++    int node = -1;
++    if (std::fscanf(f, "%d", &node) != 1) node = -1;
++    std::fclose(f);
++    return node;
++#else
++    (void) device;
++    return -1;
++#endif
++}
++
+ double probe_h2d_gbps(std::string* samples) {
+     constexpr size_t kBytes = 256ull << 20;
+     constexpr int kBursts = 4;
+diff --git a/src/core/expert_tier_ram.cpp b/src/core/expert_tier_ram.cpp
+index a620fa7e4..bb598f24e 100644
+--- a/src/core/expert_tier_ram.cpp
++++ b/src/core/expert_tier_ram.cpp
+@@ -2,6 +2,7 @@
+ // the seeding of the base slots.
+ #include "basalt/core/expert_tier.hpp"
+ 
++#include "basalt/core/card_link.hpp"
+ #include "basalt/core/device.hpp"
+ #include "basalt/core/loader.hpp"
+ #include "basalt/ggml/ggml.h"
+@@ -9,6 +10,7 @@
+ #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
+ #include "basalt/log.hpp"
+ #include "basalt/platform/file.hpp"
++#include "basalt/platform/memory.hpp"
+ #include "../kernels/cpu/sectors/async.hpp"
+ 
+ #include <algorithm>
+@@ -16,6 +18,7 @@
+ #include <atomic>
+ #include <chrono>
+ #include <cstdint>
++#include <cstdlib>
+ #include <functional>
+ #include <string>
+ #include <thread>
+@@ -162,6 +165,11 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
+     }
+     const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
+     const bool all_devices = !peers_.empty();
++    // (Lapilli ppc64le) BASALT_NUMA_ISLANDS=1: each layer's RAM tier spans the NUMA node of the card that owns that
++    // layer's thread-block of experts, so the bus copies and CPU reads of a layer stay on one AC922 island.
++    const char* numa_env = std::getenv("BASALT_NUMA_ISLANDS");
++    const bool numa_islands = numa_env != nullptr && numa_env[0] == '1' && !peers_.empty();
++    int numa_bound = 0, numa_failed = 0, numa_node_layers[64] = {};
+     for (int l = 0; l < n_layers_; ++l) {
+         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
+         if (cover_ <= 0) continue;
+@@ -171,6 +179,26 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
+             return false;
+         }
+         ram_[(size_t) l] = ram_allocations_[(size_t) l].data();
++        if (numa_islands && l < (int) layer_card_.size()) {
++            const int cu = layer_card_[(size_t) l];
++            if (cu >= 0 && cu < (int) peers_.size() && peers_[(size_t) cu]) {
++                const int node = core::device_numa_node(peers_[(size_t) cu]->device());
++                if (node >= 0 && node < 64) {
++                    if (platform::numa_bind_range(ram_[(size_t) l], core::ram_padded(span), node)) {
++                        ++numa_bound;
++                        ++numa_node_layers[node];
++                    } else {
++                        ++numa_failed;
++                    }
++                } else {
++                    ++numa_failed;
++                }
++            }
++        }
++    }
++    if (numa_env != nullptr && numa_env[0] == '1' && !peers_.empty()) {
++        basalt::log::info(s_.area.c_str(), "NUMA islands: RAM tier layers bound %d, failed %d (node0 %d, node8 %d)", numa_bound,
++                          numa_failed, numa_node_layers[0], numa_node_layers[8]);
+     }
+     // every expert's blob: into its RAM place, and onto the card that is its home, in the start's pass (the file's
+     // share is not read)
+diff --git a/src/core/peer_experts.cpp b/src/core/peer_experts.cpp
+index 7402cb2a2..1f6f1c327 100644
+--- a/src/core/peer_experts.cpp
++++ b/src/core/peer_experts.cpp
+@@ -1,10 +1,12 @@
+ // src/core/peer_experts.cpp - the peer expert tier: open, close, fill, adapt, reassign, place, sleep and wake.
+ #include "peer_experts_internal.hpp"
++#include "basalt/core/card_link.hpp"
+ #include "basalt/core/gpu_mem_info.hpp"
+ #include "basalt/core/load_progress.hpp"
+ #include "basalt/core/peer_experts.hpp"
+ #include "basalt/core/vmm.hpp"
+ #include "basalt/core/window_clock.hpp"
++#include "basalt/platform/memory.hpp"
+ 
+ #include "basalt/kernels/cpu/exl3_cpu.hpp"
+ #include "basalt/kernels/cpu/expert_layout.hpp"
+@@ -210,6 +212,18 @@ bool PeerExperts::prepare(int device, ExpertSource& src, int64_t n_layers, int64
+         ck(cudaMalloc((void**) &d_q8_, (size_t) g_cap * act_row_bytes(n_embd)), "activations", err) &&
+         ck(cudaMalloc(&d_scratch_, scratch), "scratch", err);
+     if (!alloc_ok) { close(); return false; }
++    {
++        const char* numa_env = std::getenv("BASALT_NUMA_ISLANDS");
++        if (numa_env != nullptr && numa_env[0] == '1') {
++            const int node = core::device_numa_node(device_);
++            if (node >= 0) {
++                const size_t sb = (size_t) g_cap * (size_t) n_embd * sizeof(float);
++                (void) platform::numa_bind_range(h_x_, sb, node, /*move_pages=*/true);
++                (void) platform::numa_bind_range(h_out_, sb, node, /*move_pages=*/true);
++                (void) platform::numa_bind_range(h_meta_, kMetaBytes, node, /*move_pages=*/true);
++            }
++        }
++    }
+     if (!preload_kernels(err)) { close(); return false; }
+     return true;
+ }
+diff --git a/src/platform/memory_advise.cpp b/src/platform/memory_advise.cpp
+index 1ea9d6352..26e17d516 100644
+--- a/src/platform/memory_advise.cpp
++++ b/src/platform/memory_advise.cpp
+@@ -3,6 +3,11 @@
+ // allocations, the page size.
+ #include "memory_internal.hpp"
+ 
++#if defined(__linux__)
++#include <sys/syscall.h>
++#include <unistd.h>
++#endif
++
+ namespace basalt::platform {
+ 
+ #if defined(_WIN32)
+@@ -467,6 +472,19 @@ bool drop_mapped_view(const void* base, uint64_t view_bytes, uint64_t off, uint6
+ #endif
+ }
+ 
++bool numa_bind_range(void* p, uint64_t bytes, int node, bool move_pages) {
++#if defined(__linux__)
++    if (p == nullptr || bytes == 0 || node < 0 || node >= 64) return false;
++    unsigned long mask = 1ul << node;
++    // MPOL_BIND = 2, MPOL_MF_MOVE = 2 (linux/mempolicy.h).
++    const long rc = syscall(SYS_mbind, p, (unsigned long) bytes, 2, &mask, 64, move_pages ? 2 : 0);
++    return rc == 0;
++#else
++    (void) p; (void) bytes; (void) node; (void) move_pages;
++    return false;
++#endif
++}
++
+ uint64_t system_page_size() {
+ #if defined(_WIN32)
+     return (uint64_t) page_bytes();

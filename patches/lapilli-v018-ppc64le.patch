@@ -1,0 +1,3070 @@
+diff --git a/cmake/cpu_prefill_libs.cmake b/cmake/cpu_prefill_libs.cmake
+index 85348663d..c94b3eebc 100644
+--- a/cmake/cpu_prefill_libs.cmake
++++ b/cmake/cpu_prefill_libs.cmake
+@@ -166,6 +166,9 @@ if(BASALT_ARM64)
+   basalt_arm64_kernels_cpu()   # the NEON kernels in place of the x86 ones (cmake/arm64.cmake)
+   # deferred to the end of this file, when every target and test exists: the x86 kernels' own tests are not built
+   cmake_language(DEFER CALL basalt_arm64_disable avx_bench exl3_gpu_parity iq_avx1_test iq_avx2_test iq1_avx2_test iq_avx512_test nvfp4_cpu_rows_test kq_cpu_rows_test router_dot_parity)
++elseif(BASALT_PPC64)
++  basalt_ppc64_kernels_cpu()   # the VSX / scalar kernels in place of the x86 ones (cmake/ppc64.cmake)
++  cmake_language(DEFER CALL basalt_arm64_disable avx_bench exl3_gpu_parity iq_avx1_test iq_avx2_test iq1_avx2_test iq_avx512_test nvfp4_cpu_rows_test kq_cpu_rows_test router_dot_parity)
+ endif()
+ if(BUILD_TESTING)
+   # the router lookahead's dot on each rung this CPU has (AVX2, the older CPUs' AVX1) against a double reference
+diff --git a/cmake/platform.cmake b/cmake/platform.cmake
+index a090a59d0..cc0ed2d8e 100644
+--- a/cmake/platform.cmake
++++ b/cmake/platform.cmake
+@@ -69,8 +69,9 @@ add_library(platform STATIC
+   ${BASALT_CMAKE_ROOT}/src/platform/system.cpp ${BASALT_CMAKE_ROOT}/src/platform/dynlib.cpp
+   ${BASALT_CMAKE_ROOT}/src/platform/shared_memory.cpp)
+ target_include_directories(platform PUBLIC ${BASALT_CMAKE_ROOT}/include)
+-# dlopen (DynLib) lives in libdl before glibc 2.34
+-target_link_libraries(platform PUBLIC warnings ${CMAKE_DL_LIBS})
++# dlopen (DynLib) lives in libdl before glibc 2.34; pthreads before glibc 2.34 (ppc64le EL8) too
++find_package(Threads REQUIRED)
++target_link_libraries(platform PUBLIC warnings ${CMAKE_DL_LIBS} Threads::Threads)
+ 
+ if(WIN32)
+   target_link_libraries(platform PUBLIC advapi32 dxgi)   # processor name and adapter memory budgets
+diff --git a/cmake/ppc64.cmake b/cmake/ppc64.cmake
+new file mode 100644
+index 000000000..0fea5b960
+--- /dev/null
++++ b/cmake/ppc64.cmake
+@@ -0,0 +1,44 @@
++# cmake/ppc64.cmake - what a ppc64le (POWER9) build changes in the targets the root CMakeLists.txt defines for x86-64.
++# Mirrors cmake/arm64.cmake: drop the AVX kernels and their objects, build the scalar/VSX ggml dot products instead.
++
++function(basalt_ppc64_global_flags)
++  if(NOT MSVC)
++    add_compile_options($<$<COMPILE_LANGUAGE:C>:-mcpu=power9> $<$<COMPILE_LANGUAGE:CXX>:-mcpu=power9>
++                        $<$<COMPILE_LANGUAGE:C>:-ffp-contract=off> $<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>
++                        $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffp-contract=off>)
++  endif()
++endfunction()
++
++set(BASALT_PPC_FLAGS "-mcpu=power9")
++
++function(basalt_drop_sources target regex)
++  get_target_property(_src ${target} SOURCES)
++  list(FILTER _src EXCLUDE REGEX "${regex}")
++  set_property(TARGET ${target} PROPERTY SOURCES ${_src})
++endfunction()
++
++function(basalt_ppc64_kernels_cpu)
++  # drop the x86 kernels, the x86-only expert dispatch and the AVX/Arm64 ggml dot objects
++  basalt_drop_sources(kernels_cpu "(_avx[0-9]*(_vnni|_dpbusd)?\\.cpp$|/expert\\.cpp$|f16c_scalar_msvc\\.c$|TARGET_OBJECTS:ggml_dots_avx|TARGET_OBJECTS:ggml_dots_avx2|TARGET_OBJECTS:ggml_dots_avx512)")
++  set_target_properties(ggml_dots_avx2 ggml_dots_avx512 PROPERTIES EXCLUDE_FROM_ALL ON)
++  add_library(ggml_dots_ppc OBJECT src/kernels/cpu/ggml/ggml_cpu_dots_ppc.cpp)
++  target_include_directories(ggml_dots_ppc PRIVATE include src/kernels/cpu/ggml)
++  target_compile_options(ggml_dots_ppc PRIVATE ${BASALT_PPC_FLAGS})
++  target_compile_definitions(ggml_dots_ppc PRIVATE ggml_get_type_traits_cpu=ggml_get_type_traits_cpu_ppc
++                             ggml_vec_dot_mxfp8_q8_0_scalar=ggml_vec_dot_mxfp8_q8_0_scalar_ppc
++                             ggml_mxfp8_q8_0_prep=ggml_mxfp8_q8_0_prep_ppc ggml_mxfp8_q8_0_rows=ggml_mxfp8_q8_0_rows_ppc)
++  set_target_properties(ggml_dots_ppc PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
++  target_sources(kernels_cpu PRIVATE src/kernels/cpu/ppc_mt.cpp src/kernels/cpu/x86_absent.cpp $<TARGET_OBJECTS:ggml_dots_ppc>)
++endfunction()
++
++# Tests and benches of the x86 kernels alone: not built, and their ctest entries disabled.
++function(basalt_arm64_disable)
++  foreach(_t IN LISTS ARGN)
++    if(TARGET ${_t})
++      set_target_properties(${_t} PROPERTIES EXCLUDE_FROM_ALL ON)
++    endif()
++    if(TEST ${_t})
++      set_tests_properties(${_t} PROPERTIES DISABLED ON)
++    endif()
++  endforeach()
++endfunction()
+diff --git a/cmake/requirements.cmake b/cmake/requirements.cmake
+index dfca7af93..d8afc8f83 100644
+--- a/cmake/requirements.cmake
++++ b/cmake/requirements.cmake
+@@ -20,9 +20,29 @@ endfunction()
+ # are built with it, on a V100 machine, not by release.yml's workflow, whose CUDA_VERSION is upstream's Blackwell archives')
+ # up to BASALT_CUDA_MAX, the first version refused: CUDA 13 compiles no code for compute capability 7.0.
+ set(BASALT_CUDA_MAX "13.0")
+-set(_basalt_cuda_span "12.6 to 12.9")
++execute_process(COMMAND uname -m OUTPUT_VARIABLE _basalt_uname_m OUTPUT_STRIP_TRAILING_WHITESPACE)
++function(_basalt_cuda_is_ppc out)
++  if(CMAKE_SYSTEM_PROCESSOR MATCHES "ppc64" OR CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "ppc64" OR
++     _basalt_uname_m MATCHES "ppc64")
++    set(${out} TRUE PARENT_SCOPE)
++  else()
++    set(${out} FALSE PARENT_SCOPE)
++  endif()
++endfunction()
++_basalt_cuda_is_ppc(_basalt_is_ppc)
++if(_basalt_is_ppc)
++  # ppc64le (POWER9): the CUDA toolkit for ppc64le ends at 12.4, which still builds sm_70 (V100)
++  set(_basalt_cuda_span "12.4 to 12.9")
++else()
++  set(_basalt_cuda_span "12.6 to 12.9")
++endif()
+ function(_basalt_cuda_min)
+-  set(BASALT_CUDA_MIN "12.6" PARENT_SCOPE)
++  _basalt_cuda_is_ppc(_ppc)
++  if(_ppc)
++    set(BASALT_CUDA_MIN "12.4" PARENT_SCOPE)
++  else()
++    set(BASALT_CUDA_MIN "12.6" PARENT_SCOPE)
++  endif()
+ endfunction()
+ 
+ function(basalt_check_build_tools)
+diff --git a/cmake/target_arch.cmake b/cmake/target_arch.cmake
+index bdeb576e9..0c784cd7c 100644
+--- a/cmake/target_arch.cmake
++++ b/cmake/target_arch.cmake
+@@ -10,6 +10,11 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64)$" OR "${CMAKE_CXX_COMP
+ else()
+   set(BASALT_ARM64 OFF)
+ endif()
++if(CMAKE_SYSTEM_PROCESSOR MATCHES "ppc64le|ppc64|powerpc64" OR CMAKE_CXX_COMPILER_ARCHITECTURE_ID MATCHES "ppc64")
++  set(BASALT_PPC64 ON)
++else()
++  set(BASALT_PPC64 OFF)
++endif()
+ 
+ # _basalt_cuda_arch_default is set before project() when the caller named no architecture; compiler detection then
+ # fills in the default of nvcc itself, which is replaced here.
+@@ -45,6 +50,10 @@ if(BASALT_ARM64)
+   include(${CMAKE_CURRENT_LIST_DIR}/arm64.cmake)
+   basalt_arm64_global_flags()
+   message(STATUS "basalt: Arm64, NEON CPU kernels; CUDA arch ${CMAKE_CUDA_ARCHITECTURES}")
++elseif(BASALT_PPC64)
++  include(${CMAKE_CURRENT_LIST_DIR}/ppc64.cmake)
++  basalt_ppc64_global_flags()
++  message(STATUS "basalt: ppc64le (POWER9), VSX / scalar CPU kernels; CUDA arch ${CMAKE_CUDA_ARCHITECTURES}")
+ else()
+   message(STATUS "basalt: x86-64, AVX2 / AVX-512 CPU kernels; CUDA arch ${CMAKE_CUDA_ARCHITECTURES}")
+ endif()
+diff --git a/include/basalt/core/cuda_compat.hpp b/include/basalt/core/cuda_compat.hpp
+new file mode 100644
+index 000000000..b7421e3a0
+--- /dev/null
++++ b/include/basalt/core/cuda_compat.hpp
+@@ -0,0 +1,17 @@
++// include/basalt/core/cuda_compat.hpp - CUDA 12.4 (ppc64le's last toolkit) compatibility for the runtime's
++// driver entry-point query. CUDA 12.5 added cudaGetDriverEntryPointByVersion; before it cudaGetDriverEntryPoint
++// takes no version argument.
++#pragma once
++
++#include <cuda_runtime.h>
++
++#if defined(CUDART_VERSION) && CUDART_VERSION >= 12050
++#define basalt_cudaGetDriverEntryPointByVersion cudaGetDriverEntryPointByVersion
++#else
++static inline cudaError_t basalt_cudaGetDriverEntryPointByVersion(const char* symbol, void** func_ptr,
++                                                                  unsigned int version, unsigned long long flags,
++                                                                  enum cudaDriverEntryPointQueryResult* status) {
++    (void) version;
++    return cudaGetDriverEntryPoint(symbol, func_ptr, flags, status);
++}
++#endif
+diff --git a/include/basalt/ggml/ggml.h b/include/basalt/ggml/ggml.h
+index 4313d6854..6237d9c00 100644
+--- a/include/basalt/ggml/ggml.h
++++ b/include/basalt/ggml/ggml.h
+@@ -99,6 +99,8 @@ const struct ggml_type_traits_cpu* ggml_get_type_traits_cpu_avx512(enum ggml_typ
+ const struct ggml_type_traits_cpu* ggml_get_type_traits_cpu_avx1(enum ggml_type type);
+ // The Arm64 build's table (ggml_cpu_dots_neon.c); the two above exist on x86-64 only, this one on Arm64 only.
+ const struct ggml_type_traits_cpu* ggml_get_type_traits_cpu_neon(enum ggml_type type);
++// The ppc64le (POWER9) build's table (ggml_cpu_dots_ppc.cpp); ppc64le only.
++const struct ggml_type_traits_cpu* ggml_get_type_traits_cpu_ppc(enum ggml_type type);
+ 
+ // MXFP8 rows (type 46) with the activation converted once: `prep` turns a Q8_0 row (n a multiple of 128) into
+ // n / 128 * GGML_MXFP8_PREP_BLOCK floats in the layout of the instruction set that made it, and `rows` takes `nt` (at
+@@ -119,6 +121,10 @@ void ggml_mxfp8_q8_0_rows_avx512(int n, const void* w, size_t stride, const floa
+ void ggml_mxfp8_q8_0_prep_neon(int n, const void* y, float* out);
+ void ggml_mxfp8_q8_0_rows_neon(int n, const void* w, size_t stride, const float* const* prep, int nt, float* const* out,
+                                int r0, int r1);
++void ggml_mxfp8_q8_0_prep_ppc(int n, const void* y, float* out);
++void ggml_mxfp8_q8_0_rows_ppc(int n, const void* w, size_t stride, const float* const* prep, int nt, float* const* out,
++                              int r0, int r1);
++void ggml_vec_dot_mxfp8_q8_0_scalar_ppc(int n, float* s, const void* x, const void* y);
+ void ggml_vec_dot_mxfp8_q8_0_scalar_neon(int n, float* s, const void* x, const void* y);
+ void ggml_vec_dot_mxfp8_q8_0_scalar_avx2(int n, float* s, const void* x, const void* y);
+ void ggml_vec_dot_mxfp8_q8_0_scalar_avx512(int n, float* s, const void* x, const void* y);
+diff --git a/include/basalt/kernels/cpu/expert_layout.hpp b/include/basalt/kernels/cpu/expert_layout.hpp
+index 5884e5b24..ce714dbaa 100644
+--- a/include/basalt/kernels/cpu/expert_layout.hpp
++++ b/include/basalt/kernels/cpu/expert_layout.hpp
+@@ -83,9 +83,12 @@ bool cpu_avxvnni_int8_ok();
+ bool cpu_avx1_ok();
+ /// The cap on the probes above (3 = no cap, 2 = AVX2, 1 = AVX, 0 = SSE4.2); always 3.
+ int cpu_isa_cap();
+-/// Whether this CPU runs the Arm64 kernels: NEON with the Armv8.2 dot product. False on x86-64.
++/// Whether this CPU runs the Arm64 kernels: NEON with the Armv8.2 dot product. False on x86-64 and ppc64le.
+ bool cpu_neon_ok();
++/// Whether this CPU runs the ppc64le kernels: POWER9 VSX / scalar ggml dots. True on ppc64le only.
++bool cpu_ppc_ok();
+ /// Whether this CPU runs the engine's CPU expert kernels at all: AVX2 on x86-64, the NEON dot product on Arm64.
++/// ppc64le answers false here: its experts run through the ggml trait table directly.
+ inline bool cpu_kernels_ok() { return cpu_avx2_ok() || cpu_neon_ok(); }
+ /// Whether a layer of this ggml type runs on the engine's own Q2_0 kernels (AVX2 / AVX-512 / NEON).
+ inline bool q2_native_kernels(int type) { return type == 42 && cpu_kernels_ok(); }
+diff --git a/include/basalt/kernels/cpu/ppc_mt.hpp b/include/basalt/kernels/cpu/ppc_mt.hpp
+new file mode 100644
+index 000000000..ceb43159d
+--- /dev/null
++++ b/include/basalt/kernels/cpu/ppc_mt.hpp
+@@ -0,0 +1,24 @@
++// include/basalt/kernels/cpu/ppc_mt.hpp - ppc64le (POWER9 VSX) multi-token expert row kernels.
++//
++// The scalar/VSX ggml dots decode a weight row once per token.  For prompt chunks and multi-token verify windows
++// these row kernels decode each weight block once and meet every token's Q8_K activation row, like the NEON rows.
++// Bitwise-compatible with the single-token VSX/generic dots for a token's row in the block accumulation order
++// (each type's integer sums are exact; the float accumulation follows the same block order).
++#pragma once
++
++#include "basalt/kernels/cpu/expert.hpp"
++
++#include <cstddef>
++#include <cstdint>
++
++namespace basalt::kernels::cpu {
++
++/// Whether `type` has a Power9 multi-token row kernel (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, Q8_K activations).
++bool ppc_mt_supported(int type);
++
++/// out[t][r] = (row r of w . acts[t]) * scale for rows r in [r0, r1) and t in [0, nt); `row_bytes` is the stride
++/// between rows and `n` the row width in values (a multiple of QK_K); `acts[t]` are block_q8_K rows.
++void ppc_mt_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* acts, int nt,
++                 float* const* out, int r0, int r1, float scale);
++
++}  // namespace basalt::kernels::cpu
+diff --git a/include/basalt/platform/compiler.hpp b/include/basalt/platform/compiler.hpp
+index 9a7b9dd7b..e113b5942 100644
+--- a/include/basalt/platform/compiler.hpp
++++ b/include/basalt/platform/compiler.hpp
+@@ -1,9 +1,9 @@
+ // include/basalt/platform/compiler.hpp - the compiler- and CPU-specific spellings the host code needs, behind
+ // one name each, so no source file asks which compiler it is built with.
+ //
+-// Two architectures: x86-64 (the CPU kernels are AVX2 / AVX-512) and Arm64 (NEON). Every function is inline and maps
+-// to the one instruction or builtin each compiler gives for it. The x86 probes (cpuid, xgetbv0) answer zero on Arm64,
+-// so shared code may ask them and take its "the CPU has none of this" path.
++// Three architectures: x86-64 (the CPU kernels are AVX2 / AVX-512), Arm64 (NEON) and ppc64le (POWER9 VSX / scalar).
++// Every function is inline and maps to the one instruction or builtin each compiler gives for it. The x86 probes
++// (cpuid, xgetbv0) answer zero off x86-64, so shared code may ask them and take its "the CPU has none of this" path.
+ #pragma once
+ 
+ #include <cstdint>
+@@ -22,8 +22,10 @@
+ #if defined(_MSC_VER)
+ #include <intrin.h>
+ #endif
++#elif defined(__powerpc64__) || defined(__PPC64__)
++#define BASALT_ARCH_PPC64 1
+ #else
+-#error "basalt builds for x86-64 and Arm64"
++#error "basalt builds for x86-64, Arm64 and ppc64le"
+ #endif
+ 
+ // Marks a function that uses AVX2, FMA and F16C intrinsics in a translation unit built without those flags. MSVC
+@@ -48,9 +50,11 @@ namespace basalt::platform {
+ /// Which architecture this build targets. Shared code calls an x86 kernel only inside `if constexpr (kX86)` (or from a
+ /// file CMake builds for x86 alone), and a NEON one only under kArm64.
+ #if defined(BASALT_ARCH_X86)
+-inline constexpr bool kX86 = true, kArm64 = false;
++inline constexpr bool kX86 = true, kArm64 = false, kPpc64 = false;
++#elif defined(BASALT_ARCH_ARM64)
++inline constexpr bool kX86 = false, kArm64 = true, kPpc64 = false;
+ #else
+-inline constexpr bool kX86 = false, kArm64 = true;
++inline constexpr bool kX86 = false, kArm64 = false, kPpc64 = true;
+ #endif
+ 
+ /// CPUID leaf `leaf`, subleaf `sub`: r[0..3] = EAX, EBX, ECX, EDX.
+@@ -98,6 +102,8 @@ inline int ctz32(unsigned m) {
+ inline void cpu_relax() {
+ #if defined(BASALT_ARCH_X86)
+     _mm_pause();
++#elif defined(BASALT_ARCH_PPC64)
++    __asm__ volatile("or 27,27,27");   // the POWER9 yield hint: yields the pipeline to the SMT sibling
+ #elif defined(_MSC_VER)
+     __isb(_ARM64_BARRIER_SY);
+ #else
+@@ -111,6 +117,8 @@ inline void cpu_relax() {
+ inline void store_fence() {
+ #if defined(BASALT_ARCH_X86)
+     _mm_sfence();
++#elif defined(BASALT_ARCH_PPC64)
++    __asm__ volatile("lwsync" ::: "memory");
+ #elif defined(_MSC_VER)
+     __dmb(_ARM64_BARRIER_ISHST);
+ #else
+@@ -123,6 +131,8 @@ inline void store_fence() {
+ /// flag rose): `dmb ishld` holds them until the flag's load has completed.
+ inline void load_fence() {
+ #if defined(BASALT_ARCH_X86)
++#elif defined(BASALT_ARCH_PPC64)
++    __asm__ volatile("lwsync" ::: "memory");
+ #elif defined(_MSC_VER)
+     __dmb(_ARM64_BARRIER_ISHLD);
+ #else
+@@ -136,6 +146,9 @@ inline void prefetch(const void* p, bool to_l1 = true) {
+ #if defined(BASALT_ARCH_X86)
+     if (to_l1) _mm_prefetch((const char*) p, _MM_HINT_T0);   // the hint is a compile-time constant on MSVC
+     else _mm_prefetch((const char*) p, _MM_HINT_T1);
++#elif defined(BASALT_ARCH_PPC64)
++    if (to_l1) __builtin_prefetch(p, 0, 3);
++    else __builtin_prefetch(p, 0, 2);
+ #elif defined(_MSC_VER)
+     if (to_l1) __prefetch2(p, 0);   // PLDL1KEEP; the operation is a compile-time constant on MSVC
+     else __prefetch2(p, 2);         // PLDL2KEEP
+@@ -153,6 +166,58 @@ inline float f16_round(float x) {
+     return vgetq_lane_f32(vcvt_f32_f16(vcvt_f16_f32(vdupq_n_f32(x))), 0);
+ #elif defined(_MSC_VER)
+     return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtps_ph(_mm_set_ss(x), _MM_FROUND_TO_NEAREST_INT)));
++#elif defined(BASALT_ARCH_PPC64)
++    // round to nearest even fp16, half the bit math of the software conversion (no -mfloat128 dependency)
++    uint32_t u;
++    __builtin_memcpy(&u, &x, 4);
++    const uint32_t sign = (u >> 16) & 0x8000u;
++    const uint32_t exp = (u >> 23) & 0xffu;
++    const uint32_t mant = u & 0x7fffffu;
++    uint32_t h;
++    if (exp == 0xffu) {
++        h = 0x7c00u | (mant ? 0x0200u : 0u);
++    } else if (exp > 127 + 15) {
++        h = 0x7c00u;
++    } else if (exp < 127 - 14) {
++        // subnormal or zero: shift the implicit bit down
++        const int shift = 127 - 14 + 10 - (int) exp;
++        if (shift > 24) {
++            h = 0;
++        } else {
++            const uint32_t m = 0x800000u | mant;
++            const uint32_t half = 1u << (shift - 1);
++            const uint32_t rem = m & ((1u << shift) - 1);
++            uint32_t q = m >> shift;
++            if (rem > half || (rem == half && (q & 1u))) ++q;
++            h = q;
++        }
++    } else {
++        uint32_t e = exp - 127 + 15;
++        const uint32_t rem = mant & 0xfffu;
++        uint32_t m = mant >> 13;
++        if (rem > 0x800u || (rem == 0x800u && (m & 1u))) {
++            ++m;
++            if (m == 0x400u) { m = 0; ++e; }
++        }
++        h = e >= 31 ? 0x7c00u : (e << 10) | m;
++    }
++    h |= sign;
++    const uint32_t hs = h;
++    uint32_t out;
++    if ((hs & 0x7c00u) == 0) {
++        // zero/subnormal
++        const float f = (float) (hs & 0x3ffu) * 5.9604644775390625e-8f;
++        __builtin_memcpy(&out, &f, 4);
++        out = (out & 0x7fffffffu) | ((uint32_t) (hs & 0x8000u) << 16);
++    } else if ((hs & 0x7c00u) == 0x7c00u) {
++        out = ((uint32_t) (hs & 0x8000u) << 16) | 0x7f800000u | ((uint32_t) (hs & 0x3ffu) << 13);
++    } else {
++        out = ((uint32_t) (hs & 0x8000u) << 16) | (((uint32_t) (hs >> 10) - 15u + 127u) << 23) |
++              ((uint32_t) (hs & 0x3ffu) << 13);
++    }
++    float r;
++    __builtin_memcpy(&r, &out, 4);
++    return r;
+ #else
+     return (float) (_Float16) x;
+ #endif
+diff --git a/include/basalt/vision/mmproj.hpp b/include/basalt/vision/mmproj.hpp
+index 304a1821c..ad4792e7f 100644
+--- a/include/basalt/vision/mmproj.hpp
++++ b/include/basalt/vision/mmproj.hpp
+@@ -59,6 +59,7 @@ private:
+     platform::MappedFile mapping_;   ///< the file's view, when `map_` is one
+     bool mapped_ = false;   ///< `map_` is a file mapping (else allocated memory the file was read into)
+     size_t size_ = 0;
++    std::vector<void*> owned_;   ///< decoded Q8_0 tensors (BF16 copies allocated by open)
+     Hparams hp_;
+     std::string projector_;
+     std::map<std::string, TensorRef> tensors_;
+diff --git a/src/kernels/cpu/expert_layout.cpp b/src/kernels/cpu/expert_layout.cpp
+index 2b08b7453..2b568c24e 100644
+--- a/src/kernels/cpu/expert_layout.cpp
++++ b/src/kernels/cpu/expert_layout.cpp
+@@ -133,10 +133,12 @@ bool cpu_neon_ok() {
+     return ok;
+ }
+ 
++bool cpu_ppc_ok() { return platform::kPpc64; }
++
+ std::string cpu_name() {
+-    if constexpr (platform::kArm64) {   // no CPUID: the OS's name for the processor
++    if constexpr (platform::kArm64 || platform::kPpc64) {   // no CPUID: the OS's name for the processor
+         const std::string name = platform::cpu_info().name;
+-        return name.empty() ? std::string("Arm64") : name;
++        return name.empty() ? std::string(platform::kArm64 ? "Arm64" : "ppc64le") : name;
+     }
+     unsigned r[12] = {};
+     {
+diff --git a/src/kernels/cpu/ggml/ggml_cpu_dispatch.cpp b/src/kernels/cpu/ggml/ggml_cpu_dispatch.cpp
+index 748f37cc0..f5d2df33a 100644
+--- a/src/kernels/cpu/ggml/ggml_cpu_dispatch.cpp
++++ b/src/kernels/cpu/ggml/ggml_cpu_dispatch.cpp
+@@ -10,6 +10,8 @@ const ggml_type_traits_cpu* ggml_get_type_traits_cpu(ggml_type type) {
+     if constexpr (basalt::platform::kArm64) {
+         static const bool neon = cpu::cpu_neon_ok();
+         return neon ? ggml_get_type_traits_cpu_neon(type) : nullptr;
++    } else if constexpr (basalt::platform::kPpc64) {
++        return ggml_get_type_traits_cpu_ppc(type);
+     } else {
+         static const bool avx512 = cpu::cpu_avx512_ok();
+         static const bool avx2 = cpu::cpu_avx2_ok();
+@@ -24,6 +26,8 @@ const ggml_type_traits_cpu* ggml_get_type_traits_cpu(ggml_type type) {
+ void ggml_mxfp8_q8_0_prep(int n, const void* y, float* out) {
+     if constexpr (basalt::platform::kArm64) {
+         ggml_mxfp8_q8_0_prep_neon(n, y, out);
++    } else if constexpr (basalt::platform::kPpc64) {
++        ggml_mxfp8_q8_0_prep_ppc(n, y, out);
+     } else {
+         static const bool avx512 = basalt::kernels::cpu::cpu_avx512_ok();
+         if (avx512) ggml_mxfp8_q8_0_prep_avx512(n, y, out);
+@@ -35,6 +39,8 @@ void ggml_mxfp8_q8_0_rows(int n, const void* w, size_t stride, const float* cons
+                           int r0, int r1) {
+     if constexpr (basalt::platform::kArm64) {
+         ggml_mxfp8_q8_0_rows_neon(n, w, stride, prep, nt, out, r0, r1);
++    } else if constexpr (basalt::platform::kPpc64) {
++        ggml_mxfp8_q8_0_rows_ppc(n, w, stride, prep, nt, out, r0, r1);
+     } else {
+         static const bool avx512 = basalt::kernels::cpu::cpu_avx512_ok();
+         if (avx512) ggml_mxfp8_q8_0_rows_avx512(n, w, stride, prep, nt, out, r0, r1);
+diff --git a/src/kernels/cpu/ggml/ggml_cpu_dots_ppc.cpp b/src/kernels/cpu/ggml/ggml_cpu_dots_ppc.cpp
+new file mode 100644
+index 000000000..1d7bdaa20
+--- /dev/null
++++ b/src/kernels/cpu/ggml/ggml_cpu_dots_ppc.cpp
+@@ -0,0 +1,1483 @@
++// SPDX-License-Identifier: MIT
++// CPU row dot products and activation quantizers of the ggml formats the native experts use, ppc64le (POWER9) form.
++// The scalar / VSX rows are Strata's generic dot products (ggml's *_generic reference arithmetic); MXFP4 / NVFP4 use
++// the references in ggml_quants.c and MXFP8 is Basalt's scalar row with its prepped-activation rows.
++#define GGML_COMMON_DECL_C
++#define GGML_COMMON_IMPL_C
++#include "basalt/ggml/ggml_common.h"
++
++#include "ggml_impl.h"
++
++#if defined(__POWER9_VECTOR__)
++#include <altivec.h>
++#endif
++
++#include <assert.h>
++#include <math.h>
++
++#if !defined(__powerpc64__) && !defined(__PPC64__)
++#error "ggml_cpu_dots_ppc.cpp is the ppc64le build"
++#endif
++
++#define STRATA_RESTRICT GGML_RESTRICT
++#define UNUSED GGML_UNUSED
++#define GGML_CPU_FP16_TO_FP32(x) GGML_FP16_TO_FP32(x)
++#define GGML_CPU_FP32_TO_FP16(x) GGML_FP32_TO_FP16(x)
++
++static inline float fp16_to_fp32(ggml_fp16_t h) { return GGML_FP16_TO_FP32(h); }
++
++extern "C" {
++void quantize_row_q2_0_ref(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
++void quantize_row_q5_0_ref(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
++void quantize_row_q5_1_ref(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
++void quantize_row_q8_0_ref(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
++void quantize_row_q8_1_ref(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
++void quantize_row_q8_K_ref(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
++void quantize_row_mxfp4_ref(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
++void quantize_row_nvfp4_ref(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
++}
++
++namespace {
++
++
++
++void dot_q2_0_q8_0_generic(int n, float* GGML_RESTRICT s, const void* GGML_RESTRICT vx, const void* GGML_RESTRICT vy) {
++    const int qk = QK2_0;
++    const int nb = n / qk;
++
++    assert(n % qk == 0);
++
++    const block_q2_0* GGML_RESTRICT x = (const block_q2_0*) vx;
++    const block_q8_0* GGML_RESTRICT y = (const block_q8_0*) vy;
++
++    float sumf = 0.0f;
++
++    for (int i = 0; i < nb; i++) {
++        const float d0 = fp16_to_fp32(x[i].d);
++
++        float sumi = 0.0f;
++
++        // group 64: one Q2_0 block (64 weights) maps to two Q8_0 blocks (2 * 32 = 64)
++        for (int k = 0; k < 2; k++) {
++            const block_q8_0 * GGML_RESTRICT yb = &y[i * 2 + k];
++            const float d1 = fp16_to_fp32(yb->d);
++            int sumi_block = 0;
++
++            const uint8_t * GGML_RESTRICT qs = &x[i].qs[k * 8];
++            const int8_t  * GGML_RESTRICT qy = yb->qs;
++
++            for (int b = 0; b < 8; ++b) {
++                const uint8_t byte = qs[b];
++                // Extract 4 two-bit values, map {0,1,2,3} -> {-1,0,1,2}
++                sumi_block += ((int)((byte >> 0) & 3) - 1) * qy[b*4 + 0];
++                sumi_block += ((int)((byte >> 2) & 3) - 1) * qy[b*4 + 1];
++                sumi_block += ((int)((byte >> 4) & 3) - 1) * qy[b*4 + 2];
++                sumi_block += ((int)((byte >> 6) & 3) - 1) * qy[b*4 + 3];
++            }
++
++            sumi += d1 * sumi_block;
++        }
++
++        sumf += d0 * sumi;
++    }
++
++    *s = sumf;
++}
++
++void dot_q5_0_q8_0_generic(int n, float* GGML_RESTRICT s, const void* GGML_RESTRICT vx, const void* GGML_RESTRICT vy) {
++    const int qk = QK8_0;
++    const int nb = n / qk;
++
++    int ib = 0;
++    float sumf = 0;
++
++    assert(n % qk == 0);
++    assert(qk == QK5_0);
++
++    const block_q5_0* GGML_RESTRICT x = (const block_q5_0*) vx;
++    const block_q8_0* GGML_RESTRICT y = (const block_q8_0*) vy;
++
++    for (; ib < nb; ++ib) {
++        uint32_t qh;
++        memcpy(&qh, x[ib].qh, sizeof(qh));
++
++        int sumi0 = 0;
++        int sumi1 = 0;
++
++        for (int j = 0; j < qk/2; ++j) {
++            const uint8_t xh_0 = ((qh & (1u << (j + 0 ))) >> (j + 0 )) << 4;
++            const uint8_t xh_1 = ((qh & (1u << (j + 16))) >> (j + 12));
++
++            const int32_t x0 = (int8_t)(((x[ib].qs[j] & 0x0F) | xh_0) - 16);
++            const int32_t x1 = (int8_t)(((x[ib].qs[j] >>   4) | xh_1) - 16);
++
++            sumi0 += (x0 * y[ib].qs[j]);
++            sumi1 += (x1 * y[ib].qs[j + qk/2]);
++        }
++
++        int sumi = sumi0 + sumi1;
++        sumf += (fp16_to_fp32(x[ib].d)*fp16_to_fp32(y[ib].d)) * sumi;
++    }
++
++    *s = sumf;
++}
++
++void dot_q5_1_q8_1_generic(int n, float* GGML_RESTRICT s, const void* GGML_RESTRICT vx, const void* GGML_RESTRICT vy) {
++    const int qk = QK8_1;
++    const int nb = n / qk;
++
++    int ib = 0;
++    float sumf = 0;
++
++    assert(n % qk == 0);
++    assert(qk == QK5_1);
++
++    const block_q5_1* GGML_RESTRICT x = (const block_q5_1*) vx;
++    const block_q8_1* GGML_RESTRICT y = (const block_q8_1*) vy;
++
++    for (; ib < nb; ++ib) {
++        uint32_t qh;
++        memcpy(&qh, x[ib].qh, sizeof(qh));
++
++        int sumi0 = 0;
++        int sumi1 = 0;
++
++        for (int j = 0; j < qk/2; ++j) {
++            const uint8_t xh_0 = ((qh >> (j +  0)) << 4) & 0x10;
++            const uint8_t xh_1 = ((qh >> (j + 12))     ) & 0x10;
++
++            const int32_t x0 = (x[ib].qs[j] & 0xF) | xh_0;
++            const int32_t x1 = (x[ib].qs[j] >>  4) | xh_1;
++
++            sumi0 += (x0 * y[ib].qs[j]);
++            sumi1 += (x1 * y[ib].qs[j + qk/2]);
++        }
++
++        int sumi = sumi0 + sumi1;
++        sumf += (fp16_to_fp32(x[ib].d)*fp16_to_fp32(y[ib].d))*sumi + fp16_to_fp32(x[ib].m)*fp16_to_fp32(y[ib].s);
++    }
++
++    *s = sumf;
++}
++
++void dot_q8_0_q8_0_generic(int n, float* GGML_RESTRICT s, const void* GGML_RESTRICT vx, const void* GGML_RESTRICT vy) {
++    const int qk = QK8_0;
++    const int nb = n / qk;
++
++    assert(n % qk == 0);
++
++    const block_q8_0* GGML_RESTRICT x = (const block_q8_0*) vx;
++    const block_q8_0* GGML_RESTRICT y = (const block_q8_0*) vy;
++
++    int ib = 0;
++    float sumf = 0;
++
++    for (; ib < nb; ++ib) {
++        int sumi = 0;
++
++        for (int j = 0; j < qk; j++) {
++            sumi += x[ib].qs[j]*y[ib].qs[j];
++        }
++
++        sumf += sumi*(fp16_to_fp32(x[ib].d)*fp16_to_fp32(y[ib].d));
++    }
++
++    *s = sumf;
++}
++
++void dot_iq4_nl_q8_0_generic(int n, float* GGML_RESTRICT s, const void* GGML_RESTRICT vx, const void* GGML_RESTRICT vy) {
++    assert(n % QK4_NL == 0);
++    static_assert(QK4_NL == QK8_0, "QK4_NL and QK8_0 must be the same");
++
++    const block_iq4_nl* GGML_RESTRICT x = (const block_iq4_nl*) vx;
++    const block_q8_0* GGML_RESTRICT y = (const block_q8_0*) vy;
++
++    const int nb = n / QK4_NL;
++
++    int ib = 0;
++    float sumf = 0;
++
++    for (; ib < nb; ++ib) {
++        const float d = fp16_to_fp32(y[ib].d)*fp16_to_fp32(x[ib].d);
++        int sumi1 = 0, sumi2 = 0;
++        for (int j = 0; j < QK4_NL/2; ++j) {
++            sumi1 += y[ib].qs[j+       0] * kvalues_iq4nl[x[ib].qs[j] & 0xf];
++            sumi2 += y[ib].qs[j+QK4_NL/2] * kvalues_iq4nl[x[ib].qs[j] >>  4];
++        }
++        sumf += d * (sumi1 + sumi2);
++    }
++    *s = sumf;
++}
++
++void dot_q2_K_q8_K_generic(int n, float* GGML_RESTRICT s, const void* GGML_RESTRICT vx, const void* GGML_RESTRICT vy) {
++
++    const block_q2_K* GGML_RESTRICT x = (const block_q2_K*) vx;
++    const block_q8_K* GGML_RESTRICT y = (const block_q8_K*) vy;
++
++    const int nb = n / QK_K;
++
++    float sumf = 0;
++
++    for (int i = 0; i < nb; ++i) {
++
++        const uint8_t * q2 = x[i].qs;
++        const  int8_t * q8 = y[i].qs;
++        const uint8_t * sc = x[i].scales;
++
++        int summs = 0;
++        for (int j = 0; j < 16; ++j) {
++            summs += y[i].bsums[j] * (sc[j] >> 4);
++        }
++
++        const float dall = y[i].d * fp16_to_fp32(x[i].d);
++        const float dmin = y[i].d * fp16_to_fp32(x[i].dmin);
++
++        int isum = 0;
++        int is = 0;
++        int d;
++        for (int k = 0; k < QK_K/128; ++k) {
++            int shift = 0;
++            for (int j = 0; j < 4; ++j) {
++                d = sc[is++] & 0xF;
++                int isuml = 0;
++                for (int l =  0; l < 16; ++l) isuml += q8[l] * ((q2[l] >> shift) & 3);
++                isum += d * isuml;
++                d = sc[is++] & 0xF;
++                isuml = 0;
++                for (int l = 16; l < 32; ++l) isuml += q8[l] * ((q2[l] >> shift) & 3);
++                isum += d * isuml;
++                shift += 2;
++                q8 += 32;
++            }
++            q2 += 32;
++        }
++        sumf += dall * isum - dmin * summs;
++    }
++    *s = sumf;
++}
++
++void dot_q3_K_q8_K_generic(int n, float* GGML_RESTRICT s, const void* GGML_RESTRICT vx, const void* GGML_RESTRICT vy) {
++    assert(n % QK_K == 0);
++
++    const uint32_t kmask1 = 0x03030303;
++    const uint32_t kmask2 = 0x0f0f0f0f;
++
++    const block_q3_K* GGML_RESTRICT x = (const block_q3_K*) vx;
++    const block_q8_K* GGML_RESTRICT y = (const block_q8_K*) vy;
++
++    const int nb = n / QK_K;
++
++    // scalar version
++    // This function is written like this so the compiler can manage to vectorize most of it
++    // Using -Ofast, GCC and clang manage to produce code that is within a factor of 2 or so from the
++    // manually vectorized version above. Every other version I tried would run at least 4 times slower.
++    // The ideal situation would be if we could just write the code once, and the compiler would
++    // automatically produce the best possible set of machine instructions, instead of us having to manually
++    // write vectorized versions for AVX, ARM_NEON, etc.
++
++    int8_t  aux8[QK_K];
++    int16_t aux16[8];
++    float   sums [8];
++    int32_t aux32[8];
++    memset(sums, 0, 8*sizeof(float));
++
++    uint32_t auxs[4];
++    const int8_t * scales = (const int8_t*)auxs;
++
++    float sumf = 0;
++    for (int i = 0; i < nb; ++i) {
++        const uint8_t * GGML_RESTRICT q3 = x[i].qs;
++        const uint8_t * GGML_RESTRICT hm = x[i].hmask;
++        const  int8_t * GGML_RESTRICT q8 = y[i].qs;
++        memset(aux32, 0, 8*sizeof(int32_t));
++        int8_t * GGML_RESTRICT a = aux8;
++        uint8_t m = 1;
++        for (int j = 0; j < QK_K; j += 128) {
++            for (int l = 0; l < 32; ++l) a[l] = q3[l] & 3;
++            for (int l = 0; l < 32; ++l) a[l] -= (hm[l] & m ? 0 : 4);
++            a += 32; m <<= 1;
++            for (int l = 0; l < 32; ++l) a[l] = (q3[l] >> 2) & 3;
++            for (int l = 0; l < 32; ++l) a[l] -= (hm[l] & m ? 0 : 4);
++            a += 32; m <<= 1;
++            for (int l = 0; l < 32; ++l) a[l] = (q3[l] >> 4) & 3;
++            for (int l = 0; l < 32; ++l) a[l] -= (hm[l] & m ? 0 : 4);
++            a += 32; m <<= 1;
++            for (int l = 0; l < 32; ++l) a[l] = (q3[l] >> 6) & 3;
++            for (int l = 0; l < 32; ++l) a[l] -= (hm[l] & m ? 0 : 4);
++            a += 32; m <<= 1;
++            q3 += 32;
++        }
++        a = aux8;
++
++        memcpy(auxs, x[i].scales, 12);
++        uint32_t tmp = auxs[2];
++        auxs[2] = ((auxs[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
++        auxs[3] = ((auxs[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
++        auxs[0] = (auxs[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
++        auxs[1] = (auxs[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
++        for (int j = 0; j < QK_K/16; ++j) {
++            for (int l = 0; l < 8; ++l) aux16[l] = q8[l] * a[l];
++            for (int l = 0; l < 8; ++l) aux32[l] += (scales[j] - 32) * aux16[l];
++            q8 += 8; a += 8;
++            for (int l = 0; l < 8; ++l) aux16[l] = q8[l] * a[l];
++            for (int l = 0; l < 8; ++l) aux32[l] += (scales[j] - 32) * aux16[l];
++            q8 += 8; a += 8;
++        }
++        const float d = fp16_to_fp32(x[i].d) * y[i].d;
++        for (int l = 0; l < 8; ++l) sums[l] += d * aux32[l];
++    }
++    for (int l = 0; l < 8; ++l) sumf += sums[l];
++    *s = sumf;
++}
++
++void dot_q4_K_q8_K_generic(int n, float* GGML_RESTRICT s, const void* GGML_RESTRICT vx, const void* GGML_RESTRICT vy) {
++    assert(n % QK_K == 0);
++
++    const block_q4_K* GGML_RESTRICT x = (const block_q4_K*) vx;
++    const block_q8_K* GGML_RESTRICT y = (const block_q8_K*) vy;
++
++    const int nb = n / QK_K;
++
++    static const uint32_t kmask1 = 0x3f3f3f3f;
++    static const uint32_t kmask2 = 0x0f0f0f0f;
++    static const uint32_t kmask3 = 0x03030303;
++
++    uint32_t utmp[4];
++
++    const uint8_t * scales = (const uint8_t*)&utmp[0];
++    const uint8_t * mins   = (const uint8_t*)&utmp[2];
++
++    int8_t  aux8[QK_K];
++    int16_t aux16[8];
++    float   sums [8];
++    int32_t aux32[8];
++    memset(sums, 0, 8*sizeof(float));
++
++    float sumf = 0;
++    for (int i = 0; i < nb; ++i) {
++        const uint8_t * GGML_RESTRICT q4 = x[i].qs;
++        const  int8_t * GGML_RESTRICT q8 = y[i].qs;
++        memset(aux32, 0, 8*sizeof(int32_t));
++        int8_t * GGML_RESTRICT a = aux8;
++        for (int j = 0; j < QK_K/64; ++j) {
++            for (int l = 0; l < 32; ++l) a[l] = (int8_t)(q4[l] & 0xF);
++            a += 32;
++            for (int l = 0; l < 32; ++l) a[l] = (int8_t)(q4[l]  >> 4);
++            a += 32; q4 += 32;
++        }
++        memcpy(utmp, x[i].scales, 12);
++        utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4);
++        const uint32_t uaux = utmp[1] & kmask1;
++        utmp[1] = (utmp[2] & kmask2) | (((utmp[0] >> 6) & kmask3) << 4);
++        utmp[2] = uaux;
++        utmp[0] &= kmask1;
++
++        int sumi = 0;
++        for (int j = 0; j < QK_K/16; ++j) sumi += y[i].bsums[j] * mins[j/2];
++        a = aux8;
++        int is = 0;
++        for (int j = 0; j < QK_K/32; ++j) {
++            int32_t scale = scales[is++];
++            for (int l = 0; l < 8; ++l) aux16[l] = q8[l] * a[l];
++            for (int l = 0; l < 8; ++l) aux32[l] += scale * aux16[l];
++            q8 += 8; a += 8;
++            for (int l = 0; l < 8; ++l) aux16[l] = q8[l] * a[l];
++            for (int l = 0; l < 8; ++l) aux32[l] += scale * aux16[l];
++            q8 += 8; a += 8;
++            for (int l = 0; l < 8; ++l) aux16[l] = q8[l] * a[l];
++            for (int l = 0; l < 8; ++l) aux32[l] += scale * aux16[l];
++            q8 += 8; a += 8;
++            for (int l = 0; l < 8; ++l) aux16[l] = q8[l] * a[l];
++            for (int l = 0; l < 8; ++l) aux32[l] += scale * aux16[l];
++            q8 += 8; a += 8;
++        }
++        const float d = fp16_to_fp32(x[i].d) * y[i].d;
++        for (int l = 0; l < 8; ++l) sums[l] += d * aux32[l];
++        const float dmin = fp16_to_fp32(x[i].dmin) * y[i].d;
++        sumf -= dmin * sumi;
++    }
++    for (int l = 0; l < 8; ++l) sumf += sums[l];
++    *s = sumf;
++}
++
++void dot_q5_K_q8_K_generic(int n, float* GGML_RESTRICT s, const void* GGML_RESTRICT vx, const void* GGML_RESTRICT vy) {
++    assert(n % QK_K == 0);
++
++    const block_q5_K* GGML_RESTRICT x = (const block_q5_K*) vx;
++    const block_q8_K* GGML_RESTRICT y = (const block_q8_K*) vy;
++
++    const int nb = n / QK_K;
++
++    static const uint32_t kmask1 = 0x3f3f3f3f;
++    static const uint32_t kmask2 = 0x0f0f0f0f;
++    static const uint32_t kmask3 = 0x03030303;
++
++    uint32_t utmp[4];
++
++    const uint8_t * scales = (const uint8_t*)&utmp[0];
++    const uint8_t * mins   = (const uint8_t*)&utmp[2];
++
++    int8_t  aux8[QK_K];
++    int16_t aux16[8];
++    float   sums [8];
++    int32_t aux32[8];
++    memset(sums, 0, 8*sizeof(float));
++
++    float sumf = 0;
++    for (int i = 0; i < nb; ++i) {
++        const uint8_t * GGML_RESTRICT q4 = x[i].qs;
++        const uint8_t * GGML_RESTRICT hm = x[i].qh;
++        const  int8_t * GGML_RESTRICT q8 = y[i].qs;
++        memset(aux32, 0, 8*sizeof(int32_t));
++        int8_t * GGML_RESTRICT a = aux8;
++        uint8_t m = 1;
++        for (int j = 0; j < QK_K/64; ++j) {
++            for (int l = 0; l < 32; ++l) a[l] = (int8_t)(q4[l] & 0xF);
++            for (int l = 0; l < 32; ++l) a[l] += (hm[l] & m ? 16 : 0);
++            a += 32; m <<= 1;
++            for (int l = 0; l < 32; ++l) a[l] = (int8_t)(q4[l]  >> 4);
++            for (int l = 0; l < 32; ++l) a[l] += (hm[l] & m ? 16 : 0);
++            a += 32; m <<= 1;
++            q4 += 32;
++        }
++        memcpy(utmp, x[i].scales, 12);
++        utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4);
++        const uint32_t uaux = utmp[1] & kmask1;
++        utmp[1] = (utmp[2] & kmask2) | (((utmp[0] >> 6) & kmask3) << 4);
++        utmp[2] = uaux;
++        utmp[0] &= kmask1;
++
++        int sumi = 0;
++        for (int j = 0; j < QK_K/16; ++j) sumi += y[i].bsums[j] * mins[j/2];
++        a = aux8;
++        int is = 0;
++        for (int j = 0; j < QK_K/32; ++j) {
++            int32_t scale = scales[is++];
++            for (int l = 0; l < 8; ++l) aux16[l] = q8[l] * a[l];
++            for (int l = 0; l < 8; ++l) aux32[l] += scale * aux16[l];
++            q8 += 8; a += 8;
++            for (int l = 0; l < 8; ++l) aux16[l] = q8[l] * a[l];
++            for (int l = 0; l < 8; ++l) aux32[l] += scale * aux16[l];
++            q8 += 8; a += 8;
++            for (int l = 0; l < 8; ++l) aux16[l] = q8[l] * a[l];
++            for (int l = 0; l < 8; ++l) aux32[l] += scale * aux16[l];
++            q8 += 8; a += 8;
++            for (int l = 0; l < 8; ++l) aux16[l] = q8[l] * a[l];
++            for (int l = 0; l < 8; ++l) aux32[l] += scale * aux16[l];
++            q8 += 8; a += 8;
++        }
++        const float d = fp16_to_fp32(x[i].d) * y[i].d;
++        for (int l = 0; l < 8; ++l) sums[l] += d * aux32[l];
++        const float dmin = fp16_to_fp32(x[i].dmin) * y[i].d;
++        sumf -= dmin * sumi;
++    }
++    for (int l = 0; l < 8; ++l) sumf += sums[l];
++    *s = sumf;
++}
++
++void dot_q6_K_q8_K_generic(int n, float* GGML_RESTRICT s, const void* GGML_RESTRICT vx, const void* GGML_RESTRICT vy) {
++    assert(n % QK_K == 0);
++
++    const block_q6_K* GGML_RESTRICT x = (const block_q6_K*) vx;
++    const block_q8_K* GGML_RESTRICT y = (const block_q8_K*) vy;
++
++    const int nb = n / QK_K;
++
++    int8_t  aux8[QK_K];
++    int16_t aux16[8];
++    float   sums [8];
++    int32_t aux32[8];
++    memset(sums, 0, 8*sizeof(float));
++
++    float sumf = 0;
++    for (int i = 0; i < nb; ++i) {
++        const uint8_t * GGML_RESTRICT q4 = x[i].ql;
++        const uint8_t * GGML_RESTRICT qh = x[i].qh;
++        const  int8_t * GGML_RESTRICT q8 = y[i].qs;
++        memset(aux32, 0, 8*sizeof(int32_t));
++        int8_t * GGML_RESTRICT a = aux8;
++        for (int j = 0; j < QK_K; j += 128) {
++            for (int l = 0; l < 32; ++l) {
++                a[l +  0] = (int8_t)((q4[l +  0] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
++                a[l + 32] = (int8_t)((q4[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
++                a[l + 64] = (int8_t)((q4[l +  0] >>  4) | (((qh[l] >> 4) & 3) << 4)) - 32;
++                a[l + 96] = (int8_t)((q4[l + 32] >>  4) | (((qh[l] >> 6) & 3) << 4)) - 32;
++            }
++            a  += 128;
++            q4 += 64;
++            qh += 32;
++        }
++        a = aux8;
++        int is = 0;
++        for (int j = 0; j < QK_K/16; ++j) {
++            int scale = x[i].scales[is++];
++            for (int l = 0; l < 8; ++l) aux16[l] = q8[l] * a[l];
++            for (int l = 0; l < 8; ++l) aux32[l] += scale * aux16[l];
++            q8 += 8; a += 8;
++            for (int l = 0; l < 8; ++l) aux16[l] = q8[l] * a[l];
++            for (int l = 0; l < 8; ++l) aux32[l] += scale * aux16[l];
++            q8 += 8; a += 8;
++        }
++        const float d = fp16_to_fp32(x[i].d) * y[i].d;
++        for (int l = 0; l < 8; ++l) sums[l] += d * aux32[l];
++    }
++    for (int l = 0; l < 8; ++l) sumf += sums[l];
++    *s = sumf;
++}
++
++void dot_iq1_s_q8_K_generic(int n, float* GGML_RESTRICT s, const void* GGML_RESTRICT vx, const void* GGML_RESTRICT vy) {
++    assert(n % QK_K == 0);
++    const block_iq1_s* GGML_RESTRICT x = (const block_iq1_s*) vx;
++    const block_q8_K* GGML_RESTRICT y = (const block_q8_K*) vy;
++    const int nb = n / QK_K;
++#if defined(__POWER9_VECTOR__)
++    float sumf = 0.0f;
++    for (int i = 0; i < nb; ++i) {
++        const uint8_t* qs = x[i].qs;
++        const uint16_t* qh = x[i].qh;
++        const signed char* q8 = (const signed char*) y[i].qs;
++        __vector signed int vsumi = vec_splats((signed int) 0);
++        int sumi1 = 0;
++        for (int ib = 0; ib < QK_K / 32; ++ib) {
++            const int ls = 2 * ((qh[ib] >> 12) & 7) + 1;
++            const int delta = (qh[ib] & 0x8000) ? -1 : 1;
++            const int o0 = qs[0] | (((qh[ib] >> 0) & 7) << 8);
++            const int o1 = qs[1] | (((qh[ib] >> 3) & 7) << 8);
++            const int o2 = qs[2] | (((qh[ib] >> 6) & 7) << 8);
++            const int o3 = qs[3] | (((qh[ib] >> 9) & 7) << 8);
++            const long long v0 = *(const long long*)(iq1s_grid + o0);
++            const long long v1 = *(const long long*)(iq1s_grid + o1);
++            const long long v2 = *(const long long*)(iq1s_grid + o2);
++            const long long v3 = *(const long long*)(iq1s_grid + o3);
++            __vector signed long long a01 = { v0, v1 };
++            __vector signed long long a23 = { v2, v3 };
++            __vector signed char g01 = (__vector signed char) a01;
++            __vector signed char g23 = (__vector signed char) a23;
++            __vector signed char q01 = vec_xl(0, q8);
++            __vector signed char q23 = vec_xl(16, q8);
++            q8 += 32;
++            qs += 4;
++            __vector signed short p01 = vec_add(vec_mule(g01, q01), vec_mulo(g01, q01));
++            __vector signed short p23 = vec_add(vec_mule(g23, q23), vec_mulo(g23, q23));
++            vsumi = vec_msum(p01, vec_splats((signed short) ls), vsumi);
++            vsumi = vec_msum(p23, vec_splats((signed short) ls), vsumi);
++            sumi1 += ls * delta * (y[i].bsums[2 * ib] + y[i].bsums[2 * ib + 1]);
++        }
++        const int sumi = vec_extract(vsumi, 0) + vec_extract(vsumi, 1) + vec_extract(vsumi, 2) + vec_extract(vsumi, 3);
++        sumf += fp16_to_fp32(x[i].d) * y[i].d * (sumi + IQ1S_DELTA * sumi1);
++    }
++    *s = sumf;
++#else
++    float sumf = 0;
++    for (int i = 0; i < nb; i++) {
++        const int8_t* q8 = y[i].qs;
++        const uint8_t* qs = x[i].qs;
++        const uint16_t* qh = x[i].qh;
++        int sumi = 0, sumi1 = 0;
++        for (int ib = 0; ib < QK_K / 32; ++ib) {
++            const int ls = 2 * ((qh[ib] >> 12) & 7) + 1;
++            const int delta = qh[ib] & 0x8000 ? -1 : 1;
++            int lsum = 0;
++            for (int l = 0; l < 4; ++l) {
++                const int8_t* grid = (const int8_t*)(iq1s_grid + (qs[l] | (((qh[ib] >> 3 * l) & 7) << 8)));
++                for (int j = 0; j < 8; ++j) lsum += q8[j] * grid[j];
++                q8 += 8;
++            }
++            sumi += ls * lsum;
++            sumi1 += ls * delta * (y[i].bsums[2 * ib] + y[i].bsums[2 * ib + 1]);
++            qs += 4;
++        }
++        sumf += fp16_to_fp32(x[i].d) * y[i].d * (sumi + IQ1S_DELTA * sumi1);
++    }
++    *s = sumf;
++#endif
++}
++
++void dot_iq1_m_q8_K_generic(int n, float* GGML_RESTRICT s, const void* GGML_RESTRICT vx, const void* GGML_RESTRICT vy) {
++    assert(n % QK_K == 0);
++    const block_iq1_m* GGML_RESTRICT x = (const block_iq1_m*) vx;
++    const block_q8_K* GGML_RESTRICT y = (const block_q8_K*) vy;
++    const int nb = n / QK_K;
++#if defined(__POWER9_VECTOR__)
++    // qh 的 4 字节 -> 8 个小组的符号位选择（小组 g 用 qh[g/2]，
++    // 偶数组测 0x08，奇数组测 0x80）
++    const __vector unsigned char perm_dup = {0,0,1,1,2,2,3,3, 0,0,1,1,2,2,3,3};
++    const __vector unsigned char bit_mask = {0x08,0x80,0x08,0x80,0x08,0x80,0x08,0x80,
++                                           0x08,0x80,0x08,0x80,0x08,0x80,0x08,0x80};
++    // 把 8 个小组的 delta 各展开成 8 字节（每 16 字节向量覆盖 2 个小组）
++    const __vector unsigned char exp0 = {0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1};
++    const __vector unsigned char exp1 = {2,2,2,2,2,2,2,2, 3,3,3,3,3,3,3,3};
++    const __vector unsigned char exp2 = {4,4,4,4,4,4,4,4, 5,5,5,5,5,5,5,5};
++    const __vector unsigned char exp3 = {6,6,6,6,6,6,6,6, 7,7,7,7,7,7,7,7};
++
++    const __vector unsigned char zero8  = vec_splats((unsigned char)0);
++    const __vector unsigned char shift3 = vec_splats((unsigned char)3);
++    const __vector signed char   pos1   = vec_splats((signed char)1);
++    const __vector signed char   neg1   = vec_splats((signed char)-1);
++
++    __vector float vsumf0 = vec_splats(0.0f);
++    __vector float vsumf1 = vec_splats(0.0f);
++    __vector float vsumf2 = vec_splats(0.0f);
++    __vector float vsumf3 = vec_splats(0.0f);
++
++    for (int i = 0; i < nb; ++i) {
++        const uint16_t * GGML_RESTRICT sc = (const uint16_t *)x[i].scales;
++
++        iq1m_scale_t scale;
++        scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
++
++        // 0.125 折进块级系数：sum = 0.125 * d * Σ ls*q8*(8*grid+delta_sign)
++        __vector float vd = vec_mul(vec_splats(fp16_to_fp32(scale.f16)), vec_splats(y[i].d));
++        vd = vec_mul(vd, vec_splats(IQ1M_DELTA));
++
++        __vector signed int vsumi0 = vec_splats((int32_t)0);
++        __vector signed int vsumi1 = vec_splats((int32_t)0);
++        __vector signed int vsumi2 = vec_splats((int32_t)0);
++        __vector signed int vsumi3 = vec_splats((int32_t)0);
++
++        const uint8_t * GGML_RESTRICT q1 = x[i].qs;
++        const uint8_t * GGML_RESTRICT qh = x[i].qh;
++        const int8_t  * GGML_RESTRICT q8 = y[i].qs;
++
++        for (int j = 0; j < QK_K/32; j += 2) {
++            __builtin_prefetch(q1, 0, 1);
++            __builtin_prefetch(qh, 0, 1);
++            __builtin_prefetch(q8, 0, 1);
++
++            // 8 次查表 = 64 个权重（注意 iq1_m 的高位移位是 <<8 / <<4，
++            // 与 iq1_s 的 <<8 / <<5 不同）
++            __vector signed long long aux64x2_0 = {*(const int64_t *)(iq1s_grid + (q1[0] | ((qh[0] << 8) & 0x700))), *(const int64_t *)(iq1s_grid + (q1[1] | ((qh[0] << 4) & 0x700)))};
++            __vector signed long long aux64x2_1 = {*(const int64_t *)(iq1s_grid + (q1[2] | ((qh[1] << 8) & 0x700))), *(const int64_t *)(iq1s_grid + (q1[3] | ((qh[1] << 4) & 0x700)))};
++            __vector signed long long aux64x2_2 = {*(const int64_t *)(iq1s_grid + (q1[4] | ((qh[2] << 8) & 0x700))), *(const int64_t *)(iq1s_grid + (q1[5] | ((qh[2] << 4) & 0x700)))};
++            __vector signed long long aux64x2_3 = {*(const int64_t *)(iq1s_grid + (q1[6] | ((qh[3] << 8) & 0x700))), *(const int64_t *)(iq1s_grid + (q1[7] | ((qh[3] << 4) & 0x700)))};
++
++            __vector signed char g0 = (__vector signed char)aux64x2_0;
++            __vector signed char g1 = (__vector signed char)aux64x2_1;
++            __vector signed char g2 = (__vector signed char)aux64x2_2;
++            __vector signed char g3 = (__vector signed char)aux64x2_3;
++
++            // 从 qh[0..3] 提取 8 个小组的 delta 符号（±1）
++            __vector unsigned char qh4 = vec_xl_len(qh, 4);
++            __vector unsigned char qh8 = vec_perm(qh4, qh4, perm_dup);
++            __vector __bool char   neg = vec_cmpne(vec_and(qh8, bit_mask), zero8);
++            __vector signed char   d8  = vec_sel(pos1, neg1, neg);
++
++            // w = 8*grid + delta_sign ∈ {-9,-7,-1,1,7,9}
++            __vector signed char w0 = vec_add(vec_sl(g0, shift3), vec_perm(d8, d8, exp0));
++            __vector signed char w1 = vec_add(vec_sl(g1, shift3), vec_perm(d8, d8, exp1));
++            __vector signed char w2 = vec_add(vec_sl(g2, shift3), vec_perm(d8, d8, exp2));
++            __vector signed char w3 = vec_add(vec_sl(g3, shift3), vec_perm(d8, d8, exp3));
++
++            q1 += 8;
++            qh += 4;
++
++            __vector signed char q8y0 = vec_xl( 0, q8);
++            __vector signed char q8y1 = vec_xl(16, q8);
++            __vector signed char q8y2 = vec_xl(32, q8);
++            __vector signed char q8y3 = vec_xl(48, q8);
++            q8 += 64;
++
++            // 相邻两项乘积之和（int16 安全：|w*q8| ≤ 1143）
++            __vector signed short qv0 = vec_add(vec_mule(w0, q8y0), vec_mulo(w0, q8y0));
++            __vector signed short qv1 = vec_add(vec_mule(w1, q8y1), vec_mulo(w1, q8y1));
++            __vector signed short qv2 = vec_add(vec_mule(w2, q8y2), vec_mulo(w2, q8y2));
++            __vector signed short qv3 = vec_add(vec_mule(w3, q8y3), vec_mulo(w3, q8y3));
++
++            // 本次迭代覆盖 32 权重组 j（qv0/qv1）与 j+1（qv2/qv3），
++            // 两者共用 sc[j/2]，位移分别为 0/3 与 6/9
++            const uint16_t ls1 = (uint16_t)(2*((sc[j/2] >> 0) & 0x7) + 1);
++            const uint16_t ls2 = (uint16_t)(2*((sc[j/2] >> 3) & 0x7) + 1);
++            const uint16_t ls3 = (uint16_t)(2*((sc[j/2] >> 6) & 0x7) + 1);
++            const uint16_t ls4 = (uint16_t)(2*((sc[j/2] >> 9) & 0x7) + 1);
++
++            vsumi0 = vec_msum(qv0, vec_splats((signed short)ls1), vsumi0);
++            vsumi1 = vec_msum(qv1, vec_splats((signed short)ls2), vsumi1);
++            vsumi2 = vec_msum(qv2, vec_splats((signed short)ls3), vsumi2);
++            vsumi3 = vec_msum(qv3, vec_splats((signed short)ls4), vsumi3);
++        }
++
++        vsumf0 = vec_madd(vec_ctf(vsumi0, 0), vd, vsumf0);
++        vsumf1 = vec_madd(vec_ctf(vsumi1, 0), vd, vsumf1);
++        vsumf2 = vec_madd(vec_ctf(vsumi2, 0), vd, vsumf2);
++        vsumf3 = vec_madd(vec_ctf(vsumi3, 0), vd, vsumf3);
++    }
++
++    vsumf0 = vec_add(vsumf0, vsumf2);
++    vsumf1 = vec_add(vsumf1, vsumf3);
++    vsumf0 = vec_add(vsumf0, vsumf1);
++
++    vsumf0 = vec_add(vsumf0, vec_sld(vsumf0, vsumf0, 4));
++    vsumf0 = vec_add(vsumf0, vec_sld(vsumf0, vsumf0, 8));
++
++    *s = vec_extract(vsumf0, 0);
++#else
++    iq1m_scale_t scale;
++    int sum1[2], sum2[2], delta[4];
++    float sumf = 0;
++    for (int i = 0; i < nb; i++) {
++        const int8_t*   q8 = y[i].qs;
++        const uint8_t*  qs = x[i].qs;
++        const uint8_t*  qh = x[i].qh;
++        const uint16_t* sc = (const uint16_t*) x[i].scales;
++        scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
++        int sumi1 = 0, sumi2 = 0;
++        for (int ib = 0; ib < QK_K / 32; ++ib) {
++            delta[0] = qh[0] & 0x08 ? -1 : 1;
++            delta[1] = qh[0] & 0x80 ? -1 : 1;
++            delta[2] = qh[1] & 0x08 ? -1 : 1;
++            delta[3] = qh[1] & 0x80 ? -1 : 1;
++            sum1[0] = sum1[1] = sum2[0] = sum2[1] = 0;
++            for (int l = 0; l < 4; ++l) {
++                const int8_t* grid = (const int8_t*)(iq1s_grid + (qs[l] | (((uint16_t) qh[l/2] << (8 - 4 * (l % 2))) & 0x700)));
++                int lsum1 = 0, lsum2 = 0;
++                for (int j = 0; j < 8; ++j) { lsum1 += q8[j] * grid[j]; lsum2 += q8[j]; }
++                q8 += 8;
++                sum1[l/2] += lsum1;
++                sum2[l/2] += lsum2 * delta[l];
++            }
++            const int ls1 = 2 * ((sc[ib/2] >> (6 * (ib % 2) + 0)) & 7) + 1;
++            const int ls2 = 2 * ((sc[ib/2] >> (6 * (ib % 2) + 3)) & 7) + 1;
++            sumi1 += sum1[0] * ls1 + sum1[1] * ls2;
++            sumi2 += sum2[0] * ls1 + sum2[1] * ls2;
++            qs += 4;
++            qh += 2;
++        }
++        sumf += fp16_to_fp32(scale.f16) * y[i].d * (sumi1 + IQ1M_DELTA * sumi2);
++    }
++    *s = sumf;
++#endif
++}
++
++void dot_iq2_xxs_q8_K_generic(int n, float* GGML_RESTRICT s, const void* GGML_RESTRICT vx, const void* GGML_RESTRICT vy) {
++    assert(n % QK_K == 0);
++
++    const block_iq2_xxs* GGML_RESTRICT x = (const block_iq2_xxs*) vx;
++    const block_q8_K* GGML_RESTRICT y = (const block_q8_K*) vy;
++
++    const int nb = n / QK_K;
++
++    uint32_t aux32[2];
++    const uint8_t * aux8 = (const uint8_t *)aux32;
++
++    float sumf = 0.f;
++    for (int i = 0; i < nb; ++i) {
++        const float d = fp16_to_fp32(x[i].d) * y[i].d;
++        const uint16_t * GGML_RESTRICT q2 = x[i].qs;
++        const int8_t   * GGML_RESTRICT q8 = y[i].qs;
++        int32_t bsum = 0;
++        for (int ib32 = 0; ib32 < QK_K/32; ++ib32) {
++            memcpy(aux32, q2, 2*sizeof(uint32_t));
++            q2 += 4;
++            const uint32_t ls = 2*(aux32[1] >> 28) + 1;
++            int32_t sumi = 0;
++            for (int l = 0; l < 4; ++l) {
++                const uint8_t * grid = (const uint8_t *)(iq2xxs_grid + aux8[l]);
++                const uint8_t  signs = ksigns_iq2xs[(aux32[1] >> 7*l) & 127];
++                for (int j = 0; j < 8; ++j) {
++                    sumi += grid[j] * q8[j] * (signs & kmask_iq2xs[j] ? -1 : 1);
++                }
++                q8 += 8;
++            }
++            bsum += sumi * ls;
++        }
++        sumf += d * bsum;
++    }
++    *s = 0.125f * sumf;
++}
++
++void dot_iq2_xs_q8_K_generic(int n, float* GGML_RESTRICT s, const void* GGML_RESTRICT vx, const void* GGML_RESTRICT vy) {
++    assert(n % QK_K == 0);
++
++    const block_iq2_xs* GGML_RESTRICT x = (const block_iq2_xs*) vx;
++    const block_q8_K* GGML_RESTRICT y = (const block_q8_K*) vy;
++
++    const int nb = n / QK_K;
++
++#if defined(__POWER9_VECTOR__)
++    // Power9 VSX: 16 signed bytes of the grid at a time; each ib32 = 4 grids x 8 values, first two
++    // weighted by ls1, last two by ls2.  Integer sums are exact (same bsum as the scalar loop).
++    const __vector unsigned char zero8 = vec_splats((unsigned char) 0);
++    const __vector unsigned char bitm16 = {1,2,4,8,16,32,64,128, 1,2,4,8,16,32,64,128};
++    const uint64_t rep = 0x0101010101010101ull;
++    float sumf = 0.f;
++    for (int i = 0; i < nb; ++i) {
++        const float d = fp16_to_fp32(x[i].d) * y[i].d;
++        const uint16_t* q2 = x[i].qs;
++        const uint8_t* sc = x[i].scales;
++        const int8_t* q8p = y[i].qs;
++        __vector signed int acc = vec_splats((signed int) 0);
++        for (int ib32 = 0; ib32 < QK_K/32; ++ib32) {
++            const uint16_t q0 = q2[0], q1 = q2[1], q2v = q2[2], q3 = q2[3];
++            const uint64_t g0 = iq2xs_grid[q0 & 511], g1 = iq2xs_grid[q1 & 511];
++            const uint64_t g2 = iq2xs_grid[q2v & 511], g3 = iq2xs_grid[q3 & 511];
++            const uint8_t s0 = ksigns_iq2xs[q0 >> 9], s1 = ksigns_iq2xs[q1 >> 9];
++            const uint8_t s2 = ksigns_iq2xs[q2v >> 9], s3 = ksigns_iq2xs[q3 >> 9];
++            __vector unsigned long long gp01 = { g0, g1 };
++            __vector unsigned char gu01 = (__vector unsigned char) gp01;
++            __vector unsigned long long su01 = { (uint64_t) s0 * rep, (uint64_t) s1 * rep };
++            __vector unsigned char sm01 = (__vector unsigned char) su01;
++            __vector __bool char neg01 = vec_cmpne(vec_and(sm01, bitm16), zero8);
++            __vector unsigned char wu01 = vec_sel(gu01, vec_sub(zero8, gu01), neg01);
++            const __vector signed char w01 = (__vector signed char) wu01;
++            __vector unsigned long long gp23 = { g2, g3 };
++            __vector unsigned char gu23 = (__vector unsigned char) gp23;
++            __vector unsigned long long su23 = { (uint64_t) s2 * rep, (uint64_t) s3 * rep };
++            __vector unsigned char sm23 = (__vector unsigned char) su23;
++            __vector __bool char neg23 = vec_cmpne(vec_and(sm23, bitm16), zero8);
++            __vector unsigned char wu23 = vec_sel(gu23, vec_sub(zero8, gu23), neg23);
++            const __vector signed char w23 = (__vector signed char) wu23;
++            const __vector signed char ql = vec_xl(0, q8p);
++            const __vector signed char qh = vec_xl(16, q8p);
++            q8p += 32;
++            const __vector signed short p01 = vec_add(vec_mule(w01, ql), vec_mulo(w01, ql));
++            const __vector signed short p23 = vec_add(vec_mule(w23, qh), vec_mulo(w23, qh));
++            const int ls1 = 2 * (sc[ib32] & 0xf) + 1;
++            const int ls2 = 2 * (sc[ib32] >> 4) + 1;
++            acc = vec_msum(p01, vec_splats((signed short) ls1), acc);
++            acc = vec_msum(p23, vec_splats((signed short) ls2), acc);
++            q2 += 4;
++        }
++        const int bsum = vec_extract(acc, 0) + vec_extract(acc, 1) + vec_extract(acc, 2) + vec_extract(acc, 3);
++        sumf += d * (float) bsum;
++    }
++    *s = 0.125f * sumf;
++#else
++    float sumf = 0.f;
++    for (int i = 0; i < nb; ++i) {
++        const float d = fp16_to_fp32(x[i].d) * y[i].d;
++        const uint16_t * GGML_RESTRICT q2 = x[i].qs;
++        const uint8_t  * GGML_RESTRICT sc = x[i].scales;
++        const int8_t   * GGML_RESTRICT q8 = y[i].qs;
++        int32_t bsum = 0;
++        for (int ib32 = 0; ib32 < QK_K/32; ++ib32) {
++            const uint16_t ls1 = 2*(sc[ib32] & 0xf) + 1;
++            const uint16_t ls2 = 2*(sc[ib32] >>  4) + 1;
++            int32_t sumi = 0;
++            for (int l = 0; l < 2; ++l) {
++                const uint8_t * grid = (const uint8_t *)(iq2xs_grid + (q2[l] & 511));
++                const uint8_t  signs = ksigns_iq2xs[q2[l] >> 9];
++                for (int j = 0; j < 8; ++j) {
++                    sumi += grid[j] * q8[j] * (signs & kmask_iq2xs[j] ? -1 : 1);
++                }
++                q8 += 8;
++            }
++            bsum += sumi * ls1;
++            sumi = 0;
++            for (int l = 2; l < 4; ++l) {
++                const uint8_t * grid = (const uint8_t *)(iq2xs_grid + (q2[l] & 511));
++                const uint8_t  signs = ksigns_iq2xs[q2[l] >> 9];
++                for (int j = 0; j < 8; ++j) {
++                    sumi += grid[j] * q8[j] * (signs & kmask_iq2xs[j] ? -1 : 1);
++                }
++                q8 += 8;
++            }
++            bsum += sumi * ls2;
++            q2 += 4;
++        }
++        sumf += d * bsum;
++    }
++    *s = 0.125f * sumf;
++#endif
++}
++
++void dot_iq2_s_q8_K_generic(int n, float* GGML_RESTRICT s, const void* GGML_RESTRICT vx, const void* GGML_RESTRICT vy) {
++    assert(n % QK_K == 0);
++
++    const block_iq2_s* GGML_RESTRICT x = (const block_iq2_s*) vx;
++    const block_q8_K* GGML_RESTRICT y = (const block_q8_K*) vy;
++
++    const int nb = n / QK_K;
++
++#if defined(__POWER9_VECTOR__)
++    // Power9 VSX: 4 grids (qs byte + 2 high bits from qh) x 8 values per 32 weights, first two
++    // weighted by ls1, last two by ls2; sign bytes are the block's signs[] bytes.
++    const __vector unsigned char zero8 = vec_splats((unsigned char) 0);
++    const __vector unsigned char bitm16 = {1,2,4,8,16,32,64,128, 1,2,4,8,16,32,64,128};
++    const uint64_t rep = 0x0101010101010101ull;
++    float sumf = 0.f;
++    for (int i = 0; i < nb; ++i) {
++        const float d = fp16_to_fp32(x[i].d) * y[i].d;
++        const uint8_t* qs = x[i].qs;
++        const uint8_t* signs = qs + QK_K/8;
++        const uint8_t* qh = x[i].qh;
++        const uint8_t* sc = x[i].scales;
++        const int8_t* q8p = y[i].qs;
++        __vector signed int acc = vec_splats((signed int) 0);
++        for (int ib32 = 0; ib32 < QK_K/32; ++ib32) {
++            uint64_t g[4];
++            for (int l = 0; l < 4; ++l) {
++                const unsigned idx = (unsigned) (qs[l] | (((unsigned) qh[ib32] << (8 - 2*l)) & 0x300));
++                g[l] = iq2s_grid[idx];
++            }
++            const uint8_t s0 = signs[0], s1 = signs[1], s2 = signs[2], s3 = signs[3];
++            __vector unsigned long long gp01 = { g[0], g[1] };
++            __vector unsigned char gu01 = (__vector unsigned char) gp01;
++            __vector unsigned long long su01 = { (uint64_t) s0 * rep, (uint64_t) s1 * rep };
++            __vector unsigned char sm01 = (__vector unsigned char) su01;
++            __vector __bool char neg01 = vec_cmpne(vec_and(sm01, bitm16), zero8);
++            __vector unsigned char wu01 = vec_sel(gu01, vec_sub(zero8, gu01), neg01);
++            const __vector signed char w01 = (__vector signed char) wu01;
++            __vector unsigned long long gp23 = { g[2], g[3] };
++            __vector unsigned char gu23 = (__vector unsigned char) gp23;
++            __vector unsigned long long su23 = { (uint64_t) s2 * rep, (uint64_t) s3 * rep };
++            __vector unsigned char sm23 = (__vector unsigned char) su23;
++            __vector __bool char neg23 = vec_cmpne(vec_and(sm23, bitm16), zero8);
++            __vector unsigned char wu23 = vec_sel(gu23, vec_sub(zero8, gu23), neg23);
++            const __vector signed char w23 = (__vector signed char) wu23;
++            const __vector signed char ql = vec_xl(0, q8p);
++            const __vector signed char qh8 = vec_xl(16, q8p);
++            q8p += 32;
++            const __vector signed short p01 = vec_add(vec_mule(w01, ql), vec_mulo(w01, ql));
++            const __vector signed short p23 = vec_add(vec_mule(w23, qh8), vec_mulo(w23, qh8));
++            const int ls1 = 1 + 2 * (sc[ib32] & 0xf);
++            const int ls2 = 1 + 2 * (sc[ib32] >> 4);
++            acc = vec_msum(p01, vec_splats((signed short) ls1), acc);
++            acc = vec_msum(p23, vec_splats((signed short) ls2), acc);
++            qs += 4;
++            signs += 4;
++        }
++        const int bsum = vec_extract(acc, 0) + vec_extract(acc, 1) + vec_extract(acc, 2) + vec_extract(acc, 3);
++        sumf += d * (float) bsum;
++    }
++    *s = 0.125f * sumf;
++#else
++    float sumf = 0;
++    for (int i = 0; i < nb; i++) {
++
++        const float d = fp16_to_fp32(x[i].d) * y[i].d;
++        const int8_t  * q8 = y[i].qs;
++        const uint8_t * qs = x[i].qs;
++        const uint8_t * qh = x[i].qh;
++        const uint8_t * signs = qs + QK_K/8;
++
++        int bsum = 0;
++        for (int ib32 = 0; ib32 < QK_K/32; ++ib32) {
++            int ls1 = 1 + 2*(x[i].scales[ib32] & 0xf);
++            int ls2 = 1 + 2*(x[i].scales[ib32] >>  4);
++            int sumi1 = 0, sumi2 = 0;
++            for (int l = 0; l < 2; ++l) {
++                const uint8_t * grid = (const uint8_t *)(iq2s_grid + (qs[l] | (qh[ib32] << (8-2*l) & 0x300)));
++                for (int j = 0; j < 8; ++j) {
++                    sumi1 += q8[j] * grid[j] * (signs[l] & kmask_iq2xs[j] ? -1 : 1);
++                }
++                q8 += 8;
++            }
++            for (int l = 2; l < 4; ++l) {
++                const uint8_t * grid = (const uint8_t *)(iq2s_grid + (qs[l] | (qh[ib32] << (8-2*l) & 0x300)));
++                for (int j = 0; j < 8; ++j) {
++                    sumi2 += q8[j] * grid[j] * (signs[l] & kmask_iq2xs[j] ? -1 : 1);
++                }
++                q8 += 8;
++            }
++            bsum += ls1 * sumi1 + ls2 * sumi2;
++            qs += 4;
++            signs += 4;
++        }
++
++        sumf += d * bsum;
++    }
++
++    *s = 0.125f * sumf;
++#endif
++}
++
++void dot_iq3_xxs_q8_K_generic(int n, float* GGML_RESTRICT s, const void* GGML_RESTRICT vx, const void* GGML_RESTRICT vy) {
++    assert(n % QK_K == 0);
++
++    const block_iq3_xxs* GGML_RESTRICT x = (const block_iq3_xxs*) vx;
++    const block_q8_K* GGML_RESTRICT y = (const block_q8_K*) vy;
++
++    const int nb = n / QK_K;
++
++    uint32_t aux32;
++
++    float sumf = 0.f;
++    for (int i = 0; i < nb; ++i) {
++        const float d = fp16_to_fp32(x[i].d) * y[i].d;
++        const uint8_t * GGML_RESTRICT q3 = x[i].qs;
++        const uint8_t * GGML_RESTRICT gas = x[i].qs + QK_K/4;
++        const int8_t  * GGML_RESTRICT q8 = y[i].qs;
++        int32_t bsum = 0;
++        for (int ib32 = 0; ib32 < QK_K/32; ++ib32) {
++            memcpy(&aux32, gas, sizeof(uint32_t)); gas += sizeof(uint32_t);
++            const uint32_t ls = 2*(aux32 >> 28) + 1;
++            int32_t sumi = 0;
++            for (int l = 0; l < 4; ++l) {
++                const uint8_t * grid1 = (const uint8_t *)(iq3xxs_grid + q3[2*l+0]);
++                const uint8_t * grid2 = (const uint8_t *)(iq3xxs_grid + q3[2*l+1]);
++                const uint8_t  signs = ksigns_iq2xs[(aux32 >> 7*l) & 127];
++                for (int j = 0; j < 4; ++j) {
++                    sumi += grid1[j] * q8[j+0] * (signs & kmask_iq2xs[j+0] ? -1 : 1);
++                    sumi += grid2[j] * q8[j+4] * (signs & kmask_iq2xs[j+4] ? -1 : 1);
++                }
++                q8 += 8;
++            }
++            q3 += 8;
++            bsum += sumi * ls;
++        }
++        sumf += d * bsum;
++    }
++    *s = 0.25f * sumf;
++}
++
++void dot_iq3_s_q8_K_generic(int n, float* GGML_RESTRICT s, const void* GGML_RESTRICT vx, const void* GGML_RESTRICT vy) {
++    assert(n % QK_K == 0);
++
++    const block_iq3_s* GGML_RESTRICT x = (const block_iq3_s*) vx;
++    const block_q8_K* GGML_RESTRICT y = (const block_q8_K*) vy;
++
++    const int nb = n / QK_K;
++
++    float sumf = 0.f;
++    for (int i = 0; i < nb; ++i) {
++        const float d = fp16_to_fp32(x[i].d) * y[i].d;
++        const uint8_t * GGML_RESTRICT qs = x[i].qs;
++        const uint8_t * GGML_RESTRICT qh = x[i].qh;
++        const uint8_t * GGML_RESTRICT signs = x[i].signs;
++        const int8_t  * GGML_RESTRICT q8 = y[i].qs;
++        int32_t bsum = 0;
++        for (int ib32 = 0; ib32 < QK_K/32; ib32 += 2) {
++            const uint32_t ls1 = 2*(x[i].scales[ib32/2] & 0xf) + 1;
++            const uint32_t ls2 = 2*(x[i].scales[ib32/2] >>  4) + 1;
++            int32_t sumi = 0;
++            for (int l = 0; l < 4; ++l) {
++                const uint8_t * grid1 = (const uint8_t *)(iq3s_grid + (qs[2*l+0] | ((qh[ib32+0] << (8-2*l)) & 256)));
++                const uint8_t * grid2 = (const uint8_t *)(iq3s_grid + (qs[2*l+1] | ((qh[ib32+0] << (7-2*l)) & 256)));
++                for (int j = 0; j < 4; ++j) {
++                    sumi += grid1[j] * q8[j+0] * (signs[l] & kmask_iq2xs[j+0] ? -1 : 1);
++                    sumi += grid2[j] * q8[j+4] * (signs[l] & kmask_iq2xs[j+4] ? -1 : 1);
++                }
++                q8 += 8;
++            }
++            qs += 8;
++            signs += 4;
++            bsum += sumi * ls1;
++            sumi = 0;
++            for (int l = 0; l < 4; ++l) {
++                const uint8_t * grid1 = (const uint8_t *)(iq3s_grid + (qs[2*l+0] | ((qh[ib32+1] << (8-2*l)) & 256)));
++                const uint8_t * grid2 = (const uint8_t *)(iq3s_grid + (qs[2*l+1] | ((qh[ib32+1] << (7-2*l)) & 256)));
++                for (int j = 0; j < 4; ++j) {
++                    sumi += grid1[j] * q8[j+0] * (signs[l] & kmask_iq2xs[j+0] ? -1 : 1);
++                    sumi += grid2[j] * q8[j+4] * (signs[l] & kmask_iq2xs[j+4] ? -1 : 1);
++                }
++                q8 += 8;
++            }
++            qs += 8;
++            signs += 4;
++            bsum += sumi * ls2;
++        }
++        sumf += d * bsum;
++    }
++    *s = sumf;
++}
++
++void dot_iq4_xs_q8_K_generic(int n, float* GGML_RESTRICT s, const void* GGML_RESTRICT vx, const void* GGML_RESTRICT vy) {
++    assert(n % QK_K == 0);
++
++    const block_iq4_xs* GGML_RESTRICT x = (const block_iq4_xs*) vx;
++    const block_q8_K* GGML_RESTRICT y = (const block_q8_K*) vy;
++
++    const int nb = n / QK_K;
++
++    float sumf = 0;
++    for (int ibl = 0; ibl < nb; ++ibl) {
++        const float d4d8 = fp16_to_fp32(x[ibl].d) * y[ibl].d;
++        uint16_t h = x[ibl].scales_h;
++        const uint8_t * qs = x[ibl].qs;
++        const int8_t  * q8 = y[ibl].qs;
++        for (int ib = 0; ib < QK_K/32; ib += 2) {
++            const uint8_t ls1 = (x[ibl].scales_l[ib/2] & 0xf) | ((h << 4) & 0x30);
++            const uint8_t ls2 = (x[ibl].scales_l[ib/2] >>  4) | ((h << 2) & 0x30);
++            h >>= 4;
++            const float d1 = d4d8*(ls1 - 32);
++            const float d2 = d4d8*(ls2 - 32);
++            int sumi1 = 0, sumi2 = 0;
++            for (int j = 0; j < 16; ++j) {
++                sumi1 += q8[j+ 0] * kvalues_iq4nl[qs[j] & 0xf];
++                sumi2 += q8[j+16] * kvalues_iq4nl[qs[j] >>  4];
++            }
++            sumf += d1 * (sumi1 + sumi2);
++            qs += 16;
++            q8 += 32;
++            sumi1 = sumi2 = 0;
++            for (int j = 0; j < 16; ++j) {
++                sumi1 += q8[j+ 0] * kvalues_iq4nl[qs[j] & 0xf];
++                sumi2 += q8[j+16] * kvalues_iq4nl[qs[j] >>  4];
++            }
++            sumf += d2 * (sumi1 + sumi2);
++            qs += 16;
++            q8 += 32;
++        }
++    }
++    *s = sumf;
++}
++
++
++// ---- MXFP8 scalar row (the reference bits), prepped activations and multi-token rows ----
++
++static const float k_mxfp8_e4m3[256] = {
++    0.0f, 0.001953125f, 0.00390625f, 0.005859375f, 0.0078125f, 0.009765625f, 0.01171875f, 0.013671875f,
++    0.015625f, 0.017578125f, 0.01953125f, 0.021484375f, 0.0234375f, 0.025390625f, 0.02734375f, 0.029296875f,
++    0.03125f, 0.03515625f, 0.0390625f, 0.04296875f, 0.046875f, 0.05078125f, 0.0546875f, 0.05859375f,
++    0.0625f, 0.0703125f, 0.078125f, 0.0859375f, 0.09375f, 0.1015625f, 0.109375f, 0.1171875f,
++    0.125f, 0.140625f, 0.15625f, 0.171875f, 0.1875f, 0.203125f, 0.21875f, 0.234375f,
++    0.25f, 0.28125f, 0.3125f, 0.34375f, 0.375f, 0.40625f, 0.4375f, 0.46875f,
++    0.5f, 0.5625f, 0.625f, 0.6875f, 0.75f, 0.8125f, 0.875f, 0.9375f,
++    1.0f, 1.125f, 1.25f, 1.375f, 1.5f, 1.625f, 1.75f, 1.875f,
++    2.0f, 2.25f, 2.5f, 2.75f, 3.0f, 3.25f, 3.5f, 3.75f,
++    4.0f, 4.5f, 5.0f, 5.5f, 6.0f, 6.5f, 7.0f, 7.5f,
++    8.0f, 9.0f, 10.0f, 11.0f, 12.0f, 13.0f, 14.0f, 15.0f,
++    16.0f, 18.0f, 20.0f, 22.0f, 24.0f, 26.0f, 28.0f, 30.0f,
++    32.0f, 36.0f, 40.0f, 44.0f, 48.0f, 52.0f, 56.0f, 60.0f,
++    64.0f, 72.0f, 80.0f, 88.0f, 96.0f, 104.0f, 112.0f, 120.0f,
++    128.0f, 144.0f, 160.0f, 176.0f, 192.0f, 208.0f, 224.0f, 240.0f,
++    256.0f, 288.0f, 320.0f, 352.0f, 384.0f, 416.0f, 448.0f, 0.0f,
++    -0.0f, -0.001953125f, -0.00390625f, -0.005859375f, -0.0078125f, -0.009765625f, -0.01171875f, -0.013671875f,
++    -0.015625f, -0.017578125f, -0.01953125f, -0.021484375f, -0.0234375f, -0.025390625f, -0.02734375f, -0.029296875f,
++    -0.03125f, -0.03515625f, -0.0390625f, -0.04296875f, -0.046875f, -0.05078125f, -0.0546875f, -0.05859375f,
++    -0.0625f, -0.0703125f, -0.078125f, -0.0859375f, -0.09375f, -0.1015625f, -0.109375f, -0.1171875f,
++    -0.125f, -0.140625f, -0.15625f, -0.171875f, -0.1875f, -0.203125f, -0.21875f, -0.234375f,
++    -0.25f, -0.28125f, -0.3125f, -0.34375f, -0.375f, -0.40625f, -0.4375f, -0.46875f,
++    -0.5f, -0.5625f, -0.625f, -0.6875f, -0.75f, -0.8125f, -0.875f, -0.9375f,
++    -1.0f, -1.125f, -1.25f, -1.375f, -1.5f, -1.625f, -1.75f, -1.875f,
++    -2.0f, -2.25f, -2.5f, -2.75f, -3.0f, -3.25f, -3.5f, -3.75f,
++    -4.0f, -4.5f, -5.0f, -5.5f, -6.0f, -6.5f, -7.0f, -7.5f,
++    -8.0f, -9.0f, -10.0f, -11.0f, -12.0f, -13.0f, -14.0f, -15.0f,
++    -16.0f, -18.0f, -20.0f, -22.0f, -24.0f, -26.0f, -28.0f, -30.0f,
++    -32.0f, -36.0f, -40.0f, -44.0f, -48.0f, -52.0f, -56.0f, -60.0f,
++    -64.0f, -72.0f, -80.0f, -88.0f, -96.0f, -104.0f, -112.0f, -120.0f,
++    -128.0f, -144.0f, -160.0f, -176.0f, -192.0f, -208.0f, -224.0f, -240.0f,
++    -256.0f, -288.0f, -320.0f, -352.0f, -384.0f, -416.0f, -448.0f, -0.0f
++};
++
++alignas(64) static const float k_mxfp8_ue8m0[256] = {
++    0x1.0p-127f, 0x1.0p-126f, 0x1.0p-125f, 0x1.0p-124f, 0x1.0p-123f, 0x1.0p-122f, 0x1.0p-121f, 0x1.0p-120f,
++    0x1.0p-119f, 0x1.0p-118f, 0x1.0p-117f, 0x1.0p-116f, 0x1.0p-115f, 0x1.0p-114f, 0x1.0p-113f, 0x1.0p-112f,
++    0x1.0p-111f, 0x1.0p-110f, 0x1.0p-109f, 0x1.0p-108f, 0x1.0p-107f, 0x1.0p-106f, 0x1.0p-105f, 0x1.0p-104f,
++    0x1.0p-103f, 0x1.0p-102f, 0x1.0p-101f, 0x1.0p-100f, 0x1.0p-99f,  0x1.0p-98f,  0x1.0p-97f,  0x1.0p-96f,
++    0x1.0p-95f,  0x1.0p-94f,  0x1.0p-93f,  0x1.0p-92f,  0x1.0p-91f,  0x1.0p-90f,  0x1.0p-89f,  0x1.0p-88f,
++    0x1.0p-87f,  0x1.0p-86f,  0x1.0p-85f,  0x1.0p-84f,  0x1.0p-83f,  0x1.0p-82f,  0x1.0p-81f,  0x1.0p-80f,
++    0x1.0p-79f,  0x1.0p-78f,  0x1.0p-77f,  0x1.0p-76f,  0x1.0p-75f,  0x1.0p-74f,  0x1.0p-73f,  0x1.0p-72f,
++    0x1.0p-71f,  0x1.0p-70f,  0x1.0p-69f,  0x1.0p-68f,  0x1.0p-67f,  0x1.0p-66f,  0x1.0p-65f,  0x1.0p-64f,
++    0x1.0p-63f,  0x1.0p-62f,  0x1.0p-61f,  0x1.0p-60f,  0x1.0p-59f,  0x1.0p-58f,  0x1.0p-57f,  0x1.0p-56f,
++    0x1.0p-55f,  0x1.0p-54f,  0x1.0p-53f,  0x1.0p-52f,  0x1.0p-51f,  0x1.0p-50f,  0x1.0p-49f,  0x1.0p-48f,
++    0x1.0p-47f,  0x1.0p-46f,  0x1.0p-45f,  0x1.0p-44f,  0x1.0p-43f,  0x1.0p-42f,  0x1.0p-41f,  0x1.0p-40f,
++    0x1.0p-39f,  0x1.0p-38f,  0x1.0p-37f,  0x1.0p-36f,  0x1.0p-35f,  0x1.0p-34f,  0x1.0p-33f,  0x1.0p-32f,
++    0x1.0p-31f,  0x1.0p-30f,  0x1.0p-29f,  0x1.0p-28f,  0x1.0p-27f,  0x1.0p-26f,  0x1.0p-25f,  0x1.0p-24f,
++    0x1.0p-23f,  0x1.0p-22f,  0x1.0p-21f,  0x1.0p-20f,  0x1.0p-19f,  0x1.0p-18f,  0x1.0p-17f,  0x1.0p-16f,
++    0x1.0p-15f,  0x1.0p-14f,  0x1.0p-13f,  0x1.0p-12f,  0x1.0p-11f,  0x1.0p-10f,  0x1.0p-9f,   0x1.0p-8f,
++    0x1.0p-7f,   0x1.0p-6f,   0x1.0p-5f,   0x1.0p-4f,   0x1.0p-3f,   0x1.0p-2f,   0x1.0p-1f,   0x1.0p+0f,
++    0x1.0p+1f,   0x1.0p+2f,   0x1.0p+3f,   0x1.0p+4f,   0x1.0p+5f,   0x1.0p+6f,   0x1.0p+7f,   0x1.0p+8f,
++    0x1.0p+9f,   0x1.0p+10f,  0x1.0p+11f,  0x1.0p+12f,  0x1.0p+13f,  0x1.0p+14f,  0x1.0p+15f,  0x1.0p+16f,
++    0x1.0p+17f,  0x1.0p+18f,  0x1.0p+19f,  0x1.0p+20f,  0x1.0p+21f,  0x1.0p+22f,  0x1.0p+23f,  0x1.0p+24f,
++    0x1.0p+25f,  0x1.0p+26f,  0x1.0p+27f,  0x1.0p+28f,  0x1.0p+29f,  0x1.0p+30f,  0x1.0p+31f,  0x1.0p+32f,
++    0x1.0p+33f,  0x1.0p+34f,  0x1.0p+35f,  0x1.0p+36f,  0x1.0p+37f,  0x1.0p+38f,  0x1.0p+39f,  0x1.0p+40f,
++    0x1.0p+41f,  0x1.0p+42f,  0x1.0p+43f,  0x1.0p+44f,  0x1.0p+45f,  0x1.0p+46f,  0x1.0p+47f,  0x1.0p+48f,
++    0x1.0p+49f,  0x1.0p+50f,  0x1.0p+51f,  0x1.0p+52f,  0x1.0p+53f,  0x1.0p+54f,  0x1.0p+55f,  0x1.0p+56f,
++    0x1.0p+57f,  0x1.0p+58f,  0x1.0p+59f,  0x1.0p+60f,  0x1.0p+61f,  0x1.0p+62f,  0x1.0p+63f,  0x1.0p+64f,
++    0x1.0p+65f,  0x1.0p+66f,  0x1.0p+67f,  0x1.0p+68f,  0x1.0p+69f,  0x1.0p+70f,  0x1.0p+71f,  0x1.0p+72f,
++    0x1.0p+73f,  0x1.0p+74f,  0x1.0p+75f,  0x1.0p+76f,  0x1.0p+77f,  0x1.0p+78f,  0x1.0p+79f,  0x1.0p+80f,
++    0x1.0p+81f,  0x1.0p+82f,  0x1.0p+83f,  0x1.0p+84f,  0x1.0p+85f,  0x1.0p+86f,  0x1.0p+87f,  0x1.0p+88f,
++    0x1.0p+89f,  0x1.0p+90f,  0x1.0p+91f,  0x1.0p+92f,  0x1.0p+93f,  0x1.0p+94f,  0x1.0p+95f,  0x1.0p+96f,
++    0x1.0p+97f,  0x1.0p+98f,  0x1.0p+99f,  0x1.0p+100f, 0x1.0p+101f, 0x1.0p+102f, 0x1.0p+103f, 0x1.0p+104f,
++    0x1.0p+105f, 0x1.0p+106f, 0x1.0p+107f, 0x1.0p+108f, 0x1.0p+109f, 0x1.0p+110f, 0x1.0p+111f, 0x1.0p+112f,
++    0x1.0p+113f, 0x1.0p+114f, 0x1.0p+115f, 0x1.0p+116f, 0x1.0p+117f, 0x1.0p+118f, 0x1.0p+119f, 0x1.0p+120f,
++    0x1.0p+121f, 0x1.0p+122f, 0x1.0p+123f, 0x1.0p+124f, 0x1.0p+125f, 0x1.0p+126f, 0x1.0p+127f, 0.0f
++};
++
++static inline float mxfp8_ue8m0_to_fp32(uint8_t u) {
++    return k_mxfp8_ue8m0[u];
++}
++
++// The scalar row, the table-lookup reference of the vector rows below.  Each sub-block's four lane sums run over
++// j = lane, lane + 4, ... in turn (the products are exact in fp32, so a fused and a separate multiply-add agree),
++// they combine as (l0 + l1) + (l2 + l3), and (fp16 scale * UE8M0 scale) * sum is added to the row sum, sub-block
++// by sub-block.  The build gives it its own name (CMakeLists.txt) so the unit test can call it beside the vector row.
++void ggml_vec_dot_mxfp8_q8_0_scalar(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy);
++void ggml_vec_dot_mxfp8_q8_0_scalar(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy) {
++    assert(n % QK_MXFP8 == 0);
++    const block_mxfp8 * GGML_RESTRICT x = (const block_mxfp8 *) vx;
++    const block_q8_0 * GGML_RESTRICT y = (const block_q8_0 *) vy;
++    const int nb = n / QK_MXFP8;
++    float sumf = 0.0f;
++    for (int ib = 0; ib < nb; ++ib) {
++        for (int sb = 0; sb < QK_MXFP8 / QK_MXFP8_SUB; ++sb) {
++            const block_q8_0 * yb = y + 4 * ib + sb;
++            const uint8_t * q = x[ib].qs + sb * QK_MXFP8_SUB;
++            const int8_t * a = yb->qs;
++            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
++            for (int j = 0; j < QK_MXFP8_SUB; j += 4) {
++                d0 += k_mxfp8_e4m3[q[j + 0]] * (float) a[j + 0];
++                d1 += k_mxfp8_e4m3[q[j + 1]] * (float) a[j + 1];
++                d2 += k_mxfp8_e4m3[q[j + 2]] * (float) a[j + 2];
++                d3 += k_mxfp8_e4m3[q[j + 3]] * (float) a[j + 3];
++            }
++            const float scale = GGML_CPU_FP16_TO_FP32(yb->d) * mxfp8_ue8m0_to_fp32(x[ib].d[sb]);
++            // Prevent FP contraction from fusing scale * sum into sumf, matching the vector rows' separate mul and add.
++            volatile float term = scale * ((d0 + d1) + (d2 + d3));
++            sumf += term;
++        }
++    }
++    *s = sumf;
++}
++
++// The vector rows give the scalar row's bits.  An E4M3 code is its fp16 bit pattern shifted,
++// ((c & 0x7F) << 7) | ((c & 0x80) << 8), which is the fp16 of value / 256 (subnormals included), so F16C decodes a
++// vector of weights in one instruction; the 2^8 is exact in the lane sums and is multiplied back in before the scales.  The code 0x7F / 0xFF (E4M3's NaN) is 0 in the table, so its seven low bits are cleared first.
++//
++// The activation of a row set is converted once ("prepped"): per 128 values, 128 floats re-ordered by 32-bit group
++// (four values, one step of the lane sums) so that step t of several sub-blocks is one vector and every sub-block's
++// lane sums add in the scalar order, then the four fp16 scales as floats, padded to MXFP8_PREP_BLOCK floats.  A
++// weight block is decoded once and meets every token's prepped block (up to MXFP8_MAX_TOK): a token's result is
++// the single-token dot's bits whatever the number of tokens.
++#define MXFP8_PREP_BLOCK 144
++#define MXFP8_MAX_TOK 8
++#define MXFP8_MAX_ROWS 4
++
++#define MXFP8_PREP_BLOCK 144
++#define MXFP8_MAX_TOK 8
++
++static inline void mxfp8_prep_block(const block_q8_0 * yb, float * o) {
++    for (int sb = 0; sb < 4; ++sb) {
++        for (int j = 0; j < 32; ++j) o[32 * sb + j] = (float) yb[sb].qs[j];
++        o[128 + sb] = GGML_CPU_FP16_TO_FP32(yb[sb].d);
++    }
++    for (int i = 132; i < MXFP8_PREP_BLOCK; ++i) o[i] = 0.0f;
++}
++
++}  // namespace
++
++extern "C" {
++
++
++// The prepped activation of one Q8_0 row (n a multiple of 128): n / 128 * MXFP8_PREP_BLOCK floats.
++void ggml_mxfp8_q8_0_prep(int n, const void * GGML_RESTRICT vy, float * GGML_RESTRICT out);
++void ggml_mxfp8_q8_0_prep(int n, const void * GGML_RESTRICT vy, float * GGML_RESTRICT out) {
++    assert(n % QK_MXFP8 == 0);
++    const block_q8_0 * y = (const block_q8_0 *) vy;
++    for (int ib = 0; ib < n / QK_MXFP8; ++ib) mxfp8_prep_block(y + 4 * ib, out + (size_t) ib * MXFP8_PREP_BLOCK);
++}
++
++void ggml_mxfp8_q8_0_rows(int n, const void * GGML_RESTRICT vw, size_t stride, const float * const * prep, int nt, float * const * out, int r0, int r1);
++void ggml_mxfp8_q8_0_rows(int n, const void * GGML_RESTRICT vw, size_t stride, const float * const * prep, int nt, float * const * out, int r0, int r1) {
++    assert(n % QK_MXFP8 == 0 && nt <= MXFP8_MAX_TOK);
++    const int nb = n / QK_MXFP8;
++    for (int r = r0; r < r1; ++r) {
++        const block_mxfp8 * x = (const block_mxfp8 *) ((const uint8_t *) vw + (size_t) r * stride);
++        float sumf[MXFP8_MAX_TOK] = {0};
++        for (int ib = 0; ib < nb; ++ib) {
++            for (int sb = 0; sb < 4; ++sb) {
++                const uint8_t * q = x[ib].qs + 32 * sb;
++                const float ue = mxfp8_ue8m0_to_fp32(x[ib].d[sb]);
++                for (int t = 0; t < nt; ++t) {
++                    const float * p = prep[t] + (size_t) ib * MXFP8_PREP_BLOCK + 32 * sb;
++                    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
++                    for (int j = 0; j < 32; j += 4) {
++                        d0 += k_mxfp8_e4m3[q[j + 0]] * p[j + 0];
++                        d1 += k_mxfp8_e4m3[q[j + 1]] * p[j + 1];
++                        d2 += k_mxfp8_e4m3[q[j + 2]] * p[j + 2];
++                        d3 += k_mxfp8_e4m3[q[j + 3]] * p[j + 3];
++                    }
++                    const float scale = prep[t][(size_t) ib * MXFP8_PREP_BLOCK + 128 + sb] * ue;
++                    const float sub = (d0 + d1) + (d2 + d3);
++                    volatile float term = scale * sub;
++                    sumf[t] += term;
++                }
++            }
++        }
++        for (int t = 0; t < nt; ++t) out[t][r] = sumf[t];
++    }
++}
++
++static void ggml_vec_dot_mxfp8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++    UNUSED(bs); UNUSED(bx); UNUSED(by);
++    assert(nrc == 1);
++    const block_mxfp8 * x = (const block_mxfp8 *) vx;
++    const block_q8_0 * y = (const block_q8_0 *) vy;
++    const int nb = n / QK_MXFP8;
++    float sumf = 0.0f;
++    for (int ib = 0; ib < nb; ++ib) {
++        float p[MXFP8_PREP_BLOCK];
++        mxfp8_prep_block(y + 4 * ib, p);
++        for (int sb = 0; sb < 4; ++sb) {
++            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
++            const uint8_t * q = x[ib].qs + 32 * sb;
++            const float * a = p + 32 * sb;
++            for (int j = 0; j < 32; j += 4) {
++                d0 += k_mxfp8_e4m3[q[j + 0]] * a[j + 0];
++                d1 += k_mxfp8_e4m3[q[j + 1]] * a[j + 1];
++                d2 += k_mxfp8_e4m3[q[j + 2]] * a[j + 2];
++                d3 += k_mxfp8_e4m3[q[j + 3]] * a[j + 3];
++            }
++            const float scale = p[128 + sb] * mxfp8_ue8m0_to_fp32(x[ib].d[sb]);
++            volatile float term = scale * ((d0 + d1) + (d2 + d3));
++            sumf += term;
++        }
++    }
++    *s = sumf;
++}
++
++// wrappers: the engine asks for one row (nrc == 1)
++#define DOT_WRAP(name) \
++static void name(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) { \
++    UNUSED(bs); UNUSED(bx); UNUSED(by); \
++    assert(nrc == 1); \
++    DOT_IMPL_##name(n, s, vx, vy); \
++}
++#define DOT_DECL(name) static void DOT_IMPL_##name(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy);
++
++
++static void vec_dot_q2_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
++static void vec_dot_q5_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
++static void vec_dot_q5_1_q8_1_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
++static void vec_dot_q8_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
++static void vec_dot_iq4_nl_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
++static void vec_dot_q2_K_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
++static void vec_dot_q3_K_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
++static void vec_dot_q4_K_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
++static void vec_dot_q5_K_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
++static void vec_dot_q6_K_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
++static void vec_dot_iq2_xxs_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
++static void vec_dot_iq2_xs_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
++static void vec_dot_iq3_xxs_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
++static void vec_dot_iq3_s_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
++static void vec_dot_iq2_s_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
++static void vec_dot_iq4_xs_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
++static void vec_dot_iq1_s_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
++static void vec_dot_iq1_m_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
++static void vec_dot_q2_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++    UNUSED(bs); UNUSED(bx); UNUSED(by);
++    assert(nrc == 1);
++    dot_q2_0_q8_0_generic(n, s, vx, vy);
++}
++static void vec_dot_q5_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++    UNUSED(bs); UNUSED(bx); UNUSED(by);
++    assert(nrc == 1);
++    dot_q5_0_q8_0_generic(n, s, vx, vy);
++}
++static void vec_dot_q5_1_q8_1_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++    UNUSED(bs); UNUSED(bx); UNUSED(by);
++    assert(nrc == 1);
++    dot_q5_1_q8_1_generic(n, s, vx, vy);
++}
++static void vec_dot_q8_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++    UNUSED(bs); UNUSED(bx); UNUSED(by);
++    assert(nrc == 1);
++    dot_q8_0_q8_0_generic(n, s, vx, vy);
++}
++static void vec_dot_iq4_nl_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++    UNUSED(bs); UNUSED(bx); UNUSED(by);
++    assert(nrc == 1);
++    dot_iq4_nl_q8_0_generic(n, s, vx, vy);
++}
++static void vec_dot_q2_K_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++    UNUSED(bs); UNUSED(bx); UNUSED(by);
++    assert(nrc == 1);
++    dot_q2_K_q8_K_generic(n, s, vx, vy);
++}
++static void vec_dot_q3_K_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++    UNUSED(bs); UNUSED(bx); UNUSED(by);
++    assert(nrc == 1);
++    dot_q3_K_q8_K_generic(n, s, vx, vy);
++}
++static void vec_dot_q4_K_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++    UNUSED(bs); UNUSED(bx); UNUSED(by);
++    assert(nrc == 1);
++    dot_q4_K_q8_K_generic(n, s, vx, vy);
++}
++static void vec_dot_q5_K_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++    UNUSED(bs); UNUSED(bx); UNUSED(by);
++    assert(nrc == 1);
++    dot_q5_K_q8_K_generic(n, s, vx, vy);
++}
++static void vec_dot_q6_K_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++    UNUSED(bs); UNUSED(bx); UNUSED(by);
++    assert(nrc == 1);
++    dot_q6_K_q8_K_generic(n, s, vx, vy);
++}
++static void vec_dot_iq2_xxs_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++    UNUSED(bs); UNUSED(bx); UNUSED(by);
++    assert(nrc == 1);
++    dot_iq2_xxs_q8_K_generic(n, s, vx, vy);
++}
++static void vec_dot_iq2_xs_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++    UNUSED(bs); UNUSED(bx); UNUSED(by);
++    assert(nrc == 1);
++    dot_iq2_xs_q8_K_generic(n, s, vx, vy);
++}
++static void vec_dot_iq3_xxs_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++    UNUSED(bs); UNUSED(bx); UNUSED(by);
++    assert(nrc == 1);
++    dot_iq3_xxs_q8_K_generic(n, s, vx, vy);
++}
++static void vec_dot_iq3_s_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++    UNUSED(bs); UNUSED(bx); UNUSED(by);
++    assert(nrc == 1);
++    dot_iq3_s_q8_K_generic(n, s, vx, vy);
++}
++static void vec_dot_iq2_s_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++    UNUSED(bs); UNUSED(bx); UNUSED(by);
++    assert(nrc == 1);
++    dot_iq2_s_q8_K_generic(n, s, vx, vy);
++}
++static void vec_dot_iq4_xs_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++    UNUSED(bs); UNUSED(bx); UNUSED(by);
++    assert(nrc == 1);
++    dot_iq4_xs_q8_K_generic(n, s, vx, vy);
++}
++static void vec_dot_iq1_s_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++    UNUSED(bs); UNUSED(bx); UNUSED(by);
++    assert(nrc == 1);
++    dot_iq1_s_q8_K_generic(n, s, vx, vy);
++}
++static void vec_dot_iq1_m_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++    UNUSED(bs); UNUSED(bx); UNUSED(by);
++    assert(nrc == 1);
++    dot_iq1_m_q8_K_generic(n, s, vx, vy);
++}
++
++static void vec_dot_mxfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++    UNUSED(bs); UNUSED(bx); UNUSED(by); assert(nrc == 1);
++    ggml_vec_dot_mxfp4_q8_0_ref(n, s, vx, vy);
++}
++static void vec_dot_nvfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++    UNUSED(bs); UNUSED(bx); UNUSED(by); assert(nrc == 1);
++    ggml_vec_dot_nvfp4_q8_0_ref(n, s, vx, vy);
++}
++
++static struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT];
++static const bool type_traits_cpu_init = [] {
++    type_traits_cpu[GGML_TYPE_Q2_0] = {NULL, vec_dot_q2_0_q8_0_generic, GGML_TYPE_Q8_0, 1};
++    type_traits_cpu[GGML_TYPE_Q5_0] = {NULL, vec_dot_q5_0_q8_0_generic, GGML_TYPE_Q8_0, 1};
++    type_traits_cpu[GGML_TYPE_Q5_1] = {NULL, vec_dot_q5_1_q8_1_generic, GGML_TYPE_Q8_1, 1};
++    type_traits_cpu[GGML_TYPE_Q8_0] = {quantize_row_q8_0_ref, vec_dot_q8_0_q8_0_generic, GGML_TYPE_Q8_0, 1};
++    type_traits_cpu[GGML_TYPE_Q8_1] = {quantize_row_q8_1_ref, NULL, GGML_TYPE_Q8_1, 1};
++    type_traits_cpu[GGML_TYPE_Q2_K] = {NULL, vec_dot_q2_K_q8_K_generic, GGML_TYPE_Q8_K, 1};
++    type_traits_cpu[GGML_TYPE_Q3_K] = {NULL, vec_dot_q3_K_q8_K_generic, GGML_TYPE_Q8_K, 1};
++    type_traits_cpu[GGML_TYPE_Q4_K] = {NULL, vec_dot_q4_K_q8_K_generic, GGML_TYPE_Q8_K, 1};
++    type_traits_cpu[GGML_TYPE_Q5_K] = {NULL, vec_dot_q5_K_q8_K_generic, GGML_TYPE_Q8_K, 1};
++    type_traits_cpu[GGML_TYPE_Q6_K] = {NULL, vec_dot_q6_K_q8_K_generic, GGML_TYPE_Q8_K, 1};
++    type_traits_cpu[GGML_TYPE_Q8_K] = {quantize_row_q8_K_ref, NULL, GGML_TYPE_Q8_K, 1};
++    type_traits_cpu[GGML_TYPE_IQ2_XXS] = {NULL, vec_dot_iq2_xxs_q8_K_generic, GGML_TYPE_Q8_K, 1};
++    type_traits_cpu[GGML_TYPE_IQ2_XS] = {NULL, vec_dot_iq2_xs_q8_K_generic, GGML_TYPE_Q8_K, 1};
++    type_traits_cpu[GGML_TYPE_IQ3_XXS] = {NULL, vec_dot_iq3_xxs_q8_K_generic, GGML_TYPE_Q8_K, 1};
++    type_traits_cpu[GGML_TYPE_IQ4_NL] = {NULL, vec_dot_iq4_nl_q8_0_generic, GGML_TYPE_Q8_0, 1};
++    type_traits_cpu[GGML_TYPE_IQ3_S] = {NULL, vec_dot_iq3_s_q8_K_generic, GGML_TYPE_Q8_K, 1};
++    type_traits_cpu[GGML_TYPE_IQ2_S] = {NULL, vec_dot_iq2_s_q8_K_generic, GGML_TYPE_Q8_K, 1};
++    type_traits_cpu[GGML_TYPE_IQ4_XS] = {NULL, vec_dot_iq4_xs_q8_K_generic, GGML_TYPE_Q8_K, 1};
++    type_traits_cpu[GGML_TYPE_IQ1_S] = {NULL, vec_dot_iq1_s_q8_K_generic, GGML_TYPE_Q8_K, 1};
++    type_traits_cpu[GGML_TYPE_IQ1_M] = {NULL, vec_dot_iq1_m_q8_K_generic, GGML_TYPE_Q8_K, 1};
++    type_traits_cpu[GGML_TYPE_MXFP4] = {quantize_row_mxfp4_ref, vec_dot_mxfp4_q8_0, GGML_TYPE_Q8_0, 1};
++    type_traits_cpu[GGML_TYPE_NVFP4] = {quantize_row_nvfp4_ref, vec_dot_nvfp4_q8_0, GGML_TYPE_Q8_0, 1};
++    type_traits_cpu[GGML_TYPE_MXFP8] = {NULL, ggml_vec_dot_mxfp8_q8_0, GGML_TYPE_Q8_0, 1};
++    return true;
++}();
++
++const struct ggml_type_traits_cpu * ggml_get_type_traits_cpu(enum ggml_type type) {
++    (void) type_traits_cpu_init;
++    if ((int) type < 0 || (int) type >= GGML_TYPE_COUNT) return NULL;
++    const struct ggml_type_traits_cpu * t = &type_traits_cpu[type];
++    return t->from_float != NULL || t->vec_dot != NULL ? t : NULL;
++}
++
++}  // extern "C"
+diff --git a/src/kernels/cpu/native_expert.cpp b/src/kernels/cpu/native_expert.cpp
+index cacb9c0d9..262e4e91c 100644
+--- a/src/kernels/cpu/native_expert.cpp
++++ b/src/kernels/cpu/native_expert.cpp
+@@ -15,6 +15,7 @@
+ #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
+ #include "basalt/kernels/cpu/mxfp4_avx2.hpp"
+ #include "basalt/kernels/cpu/mxfp4_neon.hpp"
++#include "basalt/kernels/cpu/ppc_mt.hpp"
+ #include "basalt/kernels/cpu/expert_layout.hpp"
+ #include "basalt/kernels/cpu/swiglu.hpp"
+ #include "basalt/platform/compiler.hpp"
+@@ -334,7 +335,7 @@ size_t native_act_stride() {
+ namespace {
+ 
+ void quantize_act(int act_type, const float* x, void* dst, int64_t n) {
+-    if constexpr (platform::kArm64) {   // every activation format through the NEON build's quantizer
++    if constexpr (platform::kArm64 || platform::kPpc64) {   // every activation format through the table's quantizer
+         traits(act_type)->from_float(x, dst, n);
+         return;
+     }
+@@ -354,6 +355,38 @@ void quantize_act(int act_type, const float* x, void* dst, int64_t n) {
+     traits(act_type)->from_float(x, dst, n);
+ }
+ 
++// ppc64le: multi-token IQ rows (Power9 VSX) for gate/up, with the layer's SwiGLU applied here.
++bool ppc_try_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
++                     int r0, int r1) {
++    if constexpr (!platform::kPpc64) {
++        (void) f; (void) blob; (void) act; (void) nt; (void) ff; (void) r0; (void) r1;
++        return false;
++    } else {
++        if (nt <= 0 || r0 >= r1) return false;
++        if (f.tail != 0 || f.gu_act != GGML_TYPE_Q8_K) return false;
++        if (!ppc_mt_supported(f.gu_type) || !ppc_mt_supported(f.up_type)) return false;
++        const int n = (int) f.n_embd, rows = (int) f.n_ff;
++        const SwiGlu glu = glu_of(f);
++        thread_local std::vector<float> gbuf, ubuf;
++        for (int t0 = 0; t0 < nt; t0 += 8) {
++            const int m = nt - t0 < 8 ? nt - t0 : 8;
++            gbuf.resize((size_t) m * rows);
++            ubuf.resize((size_t) m * rows);
++            float* gp[8];
++            float* up[8];
++            for (int t = 0; t < m; ++t) {
++                gp[t] = gbuf.data() + (size_t) t * rows;
++                up[t] = ubuf.data() + (size_t) t * rows;
++            }
++            ppc_mt_rows(f.gu_type, blob, f.gu_row, n, act + t0, m, gp, r0, r1, 1.f);
++            ppc_mt_rows(f.up_type, blob + f.up_off, f.up_row, n, act + t0, m, up, r0, r1, 1.f);
++            for (int t = 0; t < m; ++t)
++                for (int r = r0; r < r1; ++r) ff[t0 + t][r] = swiglu(glu, gp[t][r], up[t][r]);
++        }
++        return true;
++    }
++}
++
+ }  // namespace
+ 
+ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
+@@ -408,6 +441,9 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const*
+         else exl3_gu_rows(exl3_isa(), f, blob, (const float* const*) act, nt, ff, r0, r1);
+         return;
+     }
++    if constexpr (platform::kPpc64) {
++        if (ppc_try_gu_rows(f, blob, act, nt, ff, r0, r1)) return;
++    }
+     // The multi-token kernels decode the weights once for all tokens; the single-token ggml dot below serves the
+     // formats without one.  A token's rows round the same alone as in a group, so greedy output does not depend on
+     // the number of drafts in a window.  A format with only an AVX-2 kernel (IQ4_XS) takes it on AVX-2 CPUs
+@@ -575,6 +611,12 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
+         mx8_down_rows(f, blob, hq, nt, out, r0, r1);
+         return;
+     }
++    if constexpr (platform::kPpc64) {
++        if (f.tail == 0 && f.d_act == GGML_TYPE_Q8_K && ppc_mt_supported(f.d_type)) {
++            ppc_mt_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1, 1.f);
++            return;
++        }
++    }
+     // AVX-only CPUs: the 128-bit IQ4_NL (20) and Q2_0 (42) down rows (iq_avx1.cpp).
+     if (!cpu_avx2_ok() && cpu_avx1_ok() && iq128_down_supported(f.d_type)) {
+         iq128_down_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+diff --git a/src/kernels/cpu/ppc_mt.cpp b/src/kernels/cpu/ppc_mt.cpp
+new file mode 100644
+index 000000000..6b8dab0f6
+--- /dev/null
++++ b/src/kernels/cpu/ppc_mt.cpp
+@@ -0,0 +1,484 @@
++// src/kernels/cpu/ppc_mt.cpp - Power9 VSX multi-token IQ expert row kernels (see ppc_mt.hpp).
++//
++// IQ1_S / IQ1_M / IQ2_XXS are the kernels from Strata's ppc_dot_mt_table; IQ2_XS / IQ2_S are the same shape,
++// adapted from the generic VSX single-token dots so that each block's grids and signs are decoded once for all
++// tokens of a call.  A row-token's integer sums are exact and the float terms are added in block order.
++#include "basalt/kernels/cpu/ppc_mt.hpp"
++
++#include "basalt/platform/compiler.hpp"
++
++#if !defined(BASALT_ARCH_PPC64)
++#error "ppc_mt.cpp is the ppc64le build"
++#endif
++#if defined(__POWER9_VECTOR__)
++#include <altivec.h>
++#endif
++
++#define GGML_COMMON_DECL_C
++#define GGML_COMMON_IMPL_C
++#include "basalt/ggml/ggml_common.h"
++#include "basalt/ggml/ggml.h"
++
++#include <cassert>
++#include <cstring>
++
++namespace basalt::kernels::cpu {
++namespace {
++
++#if defined(__POWER9_VECTOR__)
++
++static inline float fp16_to_fp32(uint16_t h) {
++    const uint32_t w = (uint32_t) h << 16;
++    const uint32_t sign = w & UINT32_C(0x80000000);
++    const uint32_t two_w = w + w;
++    const uint32_t exp_offset = UINT32_C(0xE0) << 23;
++    const float exp_scale = 0x1.0p-112f;
++    const uint32_t norm_bits = (two_w >> 4) + exp_offset;
++    float normalized;
++    std::memcpy(&normalized, &norm_bits, 4);
++    const uint32_t magic_mask = UINT32_C(126) << 23;
++    const uint32_t den_bits = (two_w >> 17) | magic_mask;
++    float denormalized;
++    std::memcpy(&denormalized, &den_bits, 4);
++    denormalized -= 0.5f;
++    float v = (two_w < (UINT32_C(1) << 27)) ? denormalized : normalized * exp_scale;
++    uint32_t out;
++    std::memcpy(&out, &v, 4);
++    out |= sign;
++    std::memcpy(&v, &out, 4);
++    return v;
++}
++
++static inline int hsum_i32x4(__vector signed int v) {
++    return vec_extract(v, 0) + vec_extract(v, 1) + vec_extract(v, 2) + vec_extract(v, 3);
++}
++
++// ---------------- IQ1_S x Q8_K ----------------
++template <int T>
++void iq1_s_row_mt_T(int nb, const block_iq1_s* GGML_RESTRICT x, const block_q8_K* const* GGML_RESTRICT ys,
++                    float* GGML_RESTRICT out) {
++    float sumf[T];
++    for (int t = 0; t < T; ++t) sumf[t] = 0.0f;
++    for (int i = 0; i < nb; ++i) {
++        const uint8_t* qs = x[i].qs;
++        const uint16_t* qh = x[i].qh;
++        __vector signed int vsum[T];
++        int sumi1[T];
++        for (int t = 0; t < T; ++t) {
++            vsum[t] = vec_splats((signed int) 0);
++            sumi1[t] = 0;
++        }
++        for (int ib = 0; ib < QK_K / 32; ++ib) {
++            const int ls = 2 * ((qh[ib] >> 12) & 7) + 1;
++            const int delta = (qh[ib] & 0x8000) ? -1 : 1;
++            const int o0 = qs[0] | (((qh[ib] >> 0) & 7) << 8);
++            const int o1 = qs[1] | (((qh[ib] >> 3) & 7) << 8);
++            const int o2 = qs[2] | (((qh[ib] >> 6) & 7) << 8);
++            const int o3 = qs[3] | (((qh[ib] >> 9) & 7) << 8);
++            const long long v0 = *(const long long*) (iq1s_grid + o0);
++            const long long v1 = *(const long long*) (iq1s_grid + o1);
++            const long long v2 = *(const long long*) (iq1s_grid + o2);
++            const long long v3 = *(const long long*) (iq1s_grid + o3);
++            __vector signed long long a01 = {v0, v1};
++            __vector signed long long a23 = {v2, v3};
++            const __vector signed char g01 = (__vector signed char) a01;
++            const __vector signed char g23 = (__vector signed char) a23;
++            qs += 4;
++            const __vector signed short lsv = vec_splats((signed short) ls);
++            for (int t = 0; t < T; ++t) {
++                const block_q8_K* yt = ys[t] + i;
++                const signed char* q8 = (const signed char*) yt->qs + 32 * ib;
++                const __vector signed char q01 = vec_xl(0, q8);
++                const __vector signed char q23 = vec_xl(16, q8);
++                const __vector signed short p01 = vec_add(vec_mule(g01, q01), vec_mulo(g01, q01));
++                const __vector signed short p23 = vec_add(vec_mule(g23, q23), vec_mulo(g23, q23));
++                vsum[t] = vec_msum(p01, lsv, vsum[t]);
++                vsum[t] = vec_msum(p23, lsv, vsum[t]);
++                sumi1[t] += ls * delta * ((int) yt->bsums[2 * ib] + (int) yt->bsums[2 * ib + 1]);
++            }
++        }
++        for (int t = 0; t < T; ++t) {
++            const block_q8_K* yt = ys[t] + i;
++            const int sumi = hsum_i32x4(vsum[t]);
++            sumf[t] += fp16_to_fp32(x[i].d) * yt->d * (sumi + IQ1S_DELTA * sumi1[t]);
++        }
++    }
++    for (int t = 0; t < T; ++t) out[t] = sumf[t];
++}
++
++template <int T>
++void iq1_s_run_row_mt(int nb, const block_iq1_s* wr, const void* const* acts, int r, float scale, float* const* out) {
++    const block_q8_K* ys[T];
++    for (int t = 0; t < T; ++t) ys[t] = (const block_q8_K*) acts[t];
++    float v[T];
++    iq1_s_row_mt_T<T>(nb, wr, ys, v);
++    for (int t = 0; t < T; ++t) out[t][r] = v[t] * scale;
++}
++
++// ---------------- IQ1_M x Q8_K ----------------
++template <int T>
++void iq1_m_row_mt_T(int nb, const block_iq1_m* GGML_RESTRICT x, const block_q8_K* const* GGML_RESTRICT ys,
++                    float* GGML_RESTRICT out) {
++    const __vector unsigned char perm_dup = {0, 0, 1, 1, 2, 2, 3, 3, 0, 0, 1, 1, 2, 2, 3, 3};
++    const __vector unsigned char bit_mask = {0x08, 0x80, 0x08, 0x80, 0x08, 0x80, 0x08, 0x80,
++                                            0x08, 0x80, 0x08, 0x80, 0x08, 0x80, 0x08, 0x80};
++    const __vector unsigned char exp0 = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1};
++    const __vector unsigned char exp1 = {2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3};
++    const __vector unsigned char exp2 = {4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5};
++    const __vector unsigned char exp3 = {6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7};
++    const __vector unsigned char zero8 = vec_splats((unsigned char) 0);
++    const __vector unsigned char shift3 = vec_splats((unsigned char) 3);
++    const __vector signed char pos1 = vec_splats((signed char) 1);
++    const __vector signed char neg1 = vec_splats((signed char) -1);
++
++    float sumf[T];
++    for (int t = 0; t < T; ++t) sumf[t] = 0.0f;
++    for (int i = 0; i < nb; ++i) {
++        const uint16_t* sc = (const uint16_t*) x[i].scales;
++        iq1m_scale_t scale;
++        scale.u16 = (uint16_t) ((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000));
++        const float dscale = fp16_to_fp32(scale.f16);
++        __vector signed int acc[T];
++        for (int t = 0; t < T; ++t) acc[t] = vec_splats((signed int) 0);
++
++        const uint8_t* q1 = x[i].qs;
++        const uint8_t* qh = x[i].qh;
++        for (int j = 0; j < QK_K / 32; j += 2) {
++            __vector signed long long aux0 = {*(const int64_t*) (iq1s_grid + (q1[0] | ((qh[0] << 8) & 0x700))),
++                                              *(const int64_t*) (iq1s_grid + (q1[1] | ((qh[0] << 4) & 0x700)))};
++            __vector signed long long aux1 = {*(const int64_t*) (iq1s_grid + (q1[2] | ((qh[1] << 8) & 0x700))),
++                                              *(const int64_t*) (iq1s_grid + (q1[3] | ((qh[1] << 4) & 0x700)))};
++            __vector signed long long aux2 = {*(const int64_t*) (iq1s_grid + (q1[4] | ((qh[2] << 8) & 0x700))),
++                                              *(const int64_t*) (iq1s_grid + (q1[5] | ((qh[2] << 4) & 0x700)))};
++            __vector signed long long aux3 = {*(const int64_t*) (iq1s_grid + (q1[6] | ((qh[3] << 8) & 0x700))),
++                                              *(const int64_t*) (iq1s_grid + (q1[7] | ((qh[3] << 4) & 0x700)))};
++            const __vector signed char g0 = (__vector signed char) aux0;
++            const __vector signed char g1 = (__vector signed char) aux1;
++            const __vector signed char g2 = (__vector signed char) aux2;
++            const __vector signed char g3 = (__vector signed char) aux3;
++
++            const __vector unsigned char qh4 = vec_xl_len((unsigned char*) qh, 4);
++            const __vector unsigned char qh8 = vec_perm(qh4, qh4, perm_dup);
++            const __vector __bool char neg = vec_cmpne(vec_and(qh8, bit_mask), zero8);
++            const __vector signed char d8 = vec_sel(pos1, neg1, neg);
++
++            const __vector signed char w0 = vec_add(vec_sl(g0, shift3), vec_perm(d8, d8, exp0));
++            const __vector signed char w1 = vec_add(vec_sl(g1, shift3), vec_perm(d8, d8, exp1));
++            const __vector signed char w2 = vec_add(vec_sl(g2, shift3), vec_perm(d8, d8, exp2));
++            const __vector signed char w3 = vec_add(vec_sl(g3, shift3), vec_perm(d8, d8, exp3));
++            q1 += 8;
++            qh += 4;
++
++            const __vector signed short l1 = vec_splats((signed short) (2 * ((sc[j / 2] >> 0) & 0x7) + 1));
++            const __vector signed short l2 = vec_splats((signed short) (2 * ((sc[j / 2] >> 3) & 0x7) + 1));
++            const __vector signed short l3 = vec_splats((signed short) (2 * ((sc[j / 2] >> 6) & 0x7) + 1));
++            const __vector signed short l4 = vec_splats((signed short) (2 * ((sc[j / 2] >> 9) & 0x7) + 1));
++
++            for (int t = 0; t < T; ++t) {
++                const block_q8_K* yt = ys[t] + i;
++                const signed char* q8 = (const signed char*) yt->qs + (j / 2) * 64;
++                const __vector signed char q0 = vec_xl(0, q8);
++                const __vector signed char q1v = vec_xl(16, q8);
++                const __vector signed char q2v = vec_xl(32, q8);
++                const __vector signed char q3v = vec_xl(48, q8);
++                const __vector signed short qv0 = vec_add(vec_mule(w0, q0), vec_mulo(w0, q0));
++                const __vector signed short qv1 = vec_add(vec_mule(w1, q1v), vec_mulo(w1, q1v));
++                const __vector signed short qv2 = vec_add(vec_mule(w2, q2v), vec_mulo(w2, q2v));
++                const __vector signed short qv3 = vec_add(vec_mule(w3, q3v), vec_mulo(w3, q3v));
++                acc[t] = vec_msum(qv0, l1, acc[t]);
++                acc[t] = vec_msum(qv1, l2, acc[t]);
++                acc[t] = vec_msum(qv2, l3, acc[t]);
++                acc[t] = vec_msum(qv3, l4, acc[t]);
++            }
++        }
++        for (int t = 0; t < T; ++t) {
++            const int total = hsum_i32x4(acc[t]);
++            const block_q8_K* yt = ys[t] + i;
++            const float d8v = dscale * yt->d;
++            sumf[t] += d8v * ((float) total * IQ1M_DELTA);
++        }
++    }
++    for (int t = 0; t < T; ++t) out[t] = sumf[t];
++}
++
++template <int T>
++void iq1_m_run_row_mt(int nb, const block_iq1_m* wr, const void* const* acts, int r, float scale, float* const* out) {
++    const block_q8_K* ys[T];
++    for (int t = 0; t < T; ++t) ys[t] = (const block_q8_K*) acts[t];
++    float v[T];
++    iq1_m_row_mt_T<T>(nb, wr, ys, v);
++    for (int t = 0; t < T; ++t) out[t][r] = v[t] * scale;
++}
++
++// ---------------- IQ2_XXS x Q8_K ----------------
++template <int T>
++void iq2_xxs_row_mt_T(int nb, const block_iq2_xxs* GGML_RESTRICT x, const block_q8_K* const* GGML_RESTRICT ys,
++                      float* GGML_RESTRICT out) {
++    const __vector unsigned char zero8 = vec_splats((unsigned char) 0);
++    const __vector unsigned char bitm16 = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
++    const uint64_t rep = 0x0101010101010101ull;
++    float sumf[T];
++    for (int t = 0; t < T; ++t) sumf[t] = 0.0f;
++    for (int i = 0; i < nb; ++i) {
++        __vector signed int acc[T];
++        for (int t = 0; t < T; ++t) acc[t] = vec_splats((signed int) 0);
++        const uint8_t* q2b = (const uint8_t*) x[i].qs;
++        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
++            const uint8_t* qb = q2b + 8 * ib32;
++            uint32_t a1;
++            std::memcpy(&a1, qb + 4, sizeof(uint32_t));
++            const int ls = 2 * (int) (a1 >> 28) + 1;
++
++            const uint64_t g0 = iq2xxs_grid[qb[0]], g1 = iq2xxs_grid[qb[1]];
++            const uint64_t g2 = iq2xxs_grid[qb[2]], g3 = iq2xxs_grid[qb[3]];
++            const uint8_t s0 = ksigns_iq2xs[(a1 >> 0) & 127];
++            const uint8_t s1 = ksigns_iq2xs[(a1 >> 7) & 127];
++            const uint8_t s2 = ksigns_iq2xs[(a1 >> 14) & 127];
++            const uint8_t s3 = ksigns_iq2xs[(a1 >> 21) & 127];
++
++            __vector unsigned long long gp01 = {g0, g1};
++            __vector unsigned char gu01 = (__vector unsigned char) gp01;
++            __vector unsigned long long su01 = {(uint64_t) s0 * rep, (uint64_t) s1 * rep};
++            __vector unsigned char sm01 = (__vector unsigned char) su01;
++            __vector __bool char neg01 = vec_cmpne(vec_and(sm01, bitm16), zero8);
++            __vector unsigned char wu01 = vec_sel(gu01, vec_sub(zero8, gu01), neg01);
++            const __vector signed char w01 = (__vector signed char) wu01;
++
++            __vector unsigned long long gp23 = {g2, g3};
++            __vector unsigned char gu23 = (__vector unsigned char) gp23;
++            __vector unsigned long long su23 = {(uint64_t) s2 * rep, (uint64_t) s3 * rep};
++            __vector unsigned char sm23 = (__vector unsigned char) su23;
++            __vector __bool char neg23 = vec_cmpne(vec_and(sm23, bitm16), zero8);
++            __vector unsigned char wu23 = vec_sel(gu23, vec_sub(zero8, gu23), neg23);
++            const __vector signed char w23 = (__vector signed char) wu23;
++
++            const __vector signed short lsv = vec_splats((signed short) ls);
++            for (int t = 0; t < T; ++t) {
++                const block_q8_K* yt = ys[t] + i;
++                const signed char* q8 = (const signed char*) yt->qs + 32 * ib32;
++                const __vector signed char ql = vec_xl(0, q8);
++                const __vector signed char qh = vec_xl(16, q8);
++                const __vector signed short p01 = vec_add(vec_mule(w01, ql), vec_mulo(w01, ql));
++                const __vector signed short p23 = vec_add(vec_mule(w23, qh), vec_mulo(w23, qh));
++                acc[t] = vec_msum(p01, lsv, acc[t]);
++                acc[t] = vec_msum(p23, lsv, acc[t]);
++            }
++        }
++        for (int t = 0; t < T; ++t) {
++            const block_q8_K* yt = ys[t] + i;
++            const int bsum = hsum_i32x4(acc[t]);
++            sumf[t] += fp16_to_fp32(x[i].d) * yt->d * (float) bsum;
++        }
++    }
++    for (int t = 0; t < T; ++t) out[t] = 0.125f * sumf[t];
++}
++
++template <int T>
++void iq2_xxs_run_row_mt(int nb, const block_iq2_xxs* wr, const void* const* acts, int r, float scale,
++                        float* const* out) {
++    const block_q8_K* ys[T];
++    for (int t = 0; t < T; ++t) ys[t] = (const block_q8_K*) acts[t];
++    float v[T];
++    iq2_xxs_row_mt_T<T>(nb, wr, ys, v);
++    for (int t = 0; t < T; ++t) out[t][r] = v[t] * scale;
++}
++
++// ---------------- IQ2_XS x Q8_K ----------------
++template <int T>
++void iq2_xs_row_mt_T(int nb, const block_iq2_xs* GGML_RESTRICT x, const block_q8_K* const* GGML_RESTRICT ys,
++                     float* GGML_RESTRICT out) {
++    const __vector unsigned char zero8 = vec_splats((unsigned char) 0);
++    const __vector unsigned char bitm16 = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
++    const uint64_t rep = 0x0101010101010101ull;
++    float sumf[T];
++    for (int t = 0; t < T; ++t) sumf[t] = 0.0f;
++    for (int i = 0; i < nb; ++i) {
++        __vector signed int acc[T];
++        for (int t = 0; t < T; ++t) acc[t] = vec_splats((signed int) 0);
++        const uint16_t* q2 = x[i].qs;
++        const uint8_t* sc = x[i].scales;
++        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
++            const uint16_t q0 = q2[0], q1 = q2[1], q2v = q2[2], q3 = q2[3];
++            const uint64_t g0 = iq2xs_grid[q0 & 511], g1 = iq2xs_grid[q1 & 511];
++            const uint64_t g2 = iq2xs_grid[q2v & 511], g3 = iq2xs_grid[q3 & 511];
++            const uint8_t s0 = ksigns_iq2xs[q0 >> 9], s1 = ksigns_iq2xs[q1 >> 9];
++            const uint8_t s2 = ksigns_iq2xs[q2v >> 9], s3 = ksigns_iq2xs[q3 >> 9];
++            __vector unsigned long long gp01 = {g0, g1};
++            __vector unsigned char gu01 = (__vector unsigned char) gp01;
++            __vector unsigned long long su01 = {(uint64_t) s0 * rep, (uint64_t) s1 * rep};
++            __vector unsigned char sm01 = (__vector unsigned char) su01;
++            __vector __bool char neg01 = vec_cmpne(vec_and(sm01, bitm16), zero8);
++            __vector unsigned char wu01 = vec_sel(gu01, vec_sub(zero8, gu01), neg01);
++            const __vector signed char w01 = (__vector signed char) wu01;
++            __vector unsigned long long gp23 = {g2, g3};
++            __vector unsigned char gu23 = (__vector unsigned char) gp23;
++            __vector unsigned long long su23 = {(uint64_t) s2 * rep, (uint64_t) s3 * rep};
++            __vector unsigned char sm23 = (__vector unsigned char) su23;
++            __vector __bool char neg23 = vec_cmpne(vec_and(sm23, bitm16), zero8);
++            __vector unsigned char wu23 = vec_sel(gu23, vec_sub(zero8, gu23), neg23);
++            const __vector signed char w23 = (__vector signed char) wu23;
++            const __vector signed short lsv1 = vec_splats((signed short) (2 * (sc[ib32] & 0xf) + 1));
++            const __vector signed short lsv2 = vec_splats((signed short) (2 * (sc[ib32] >> 4) + 1));
++            for (int t = 0; t < T; ++t) {
++                const block_q8_K* yt = ys[t] + i;
++                const signed char* q8 = (const signed char*) yt->qs + 32 * ib32;
++                const __vector signed char ql = vec_xl(0, q8);
++                const __vector signed char qh = vec_xl(16, q8);
++                const __vector signed short p01 = vec_add(vec_mule(w01, ql), vec_mulo(w01, ql));
++                const __vector signed short p23 = vec_add(vec_mule(w23, qh), vec_mulo(w23, qh));
++                acc[t] = vec_msum(p01, lsv1, acc[t]);
++                acc[t] = vec_msum(p23, lsv2, acc[t]);
++            }
++            q2 += 4;
++        }
++        for (int t = 0; t < T; ++t) {
++            const block_q8_K* yt = ys[t] + i;
++            const int bsum = hsum_i32x4(acc[t]);
++            sumf[t] += fp16_to_fp32(x[i].d) * yt->d * (float) bsum;
++        }
++    }
++    for (int t = 0; t < T; ++t) out[t] = 0.125f * sumf[t];
++}
++
++template <int T>
++void iq2_xs_run_row_mt(int nb, const block_iq2_xs* wr, const void* const* acts, int r, float scale, float* const* out) {
++    const block_q8_K* ys[T];
++    for (int t = 0; t < T; ++t) ys[t] = (const block_q8_K*) acts[t];
++    float v[T];
++    iq2_xs_row_mt_T<T>(nb, wr, ys, v);
++    for (int t = 0; t < T; ++t) out[t][r] = v[t] * scale;
++}
++
++// ---------------- IQ2_S x Q8_K ----------------
++template <int T>
++void iq2_s_row_mt_T(int nb, const block_iq2_s* GGML_RESTRICT x, const block_q8_K* const* GGML_RESTRICT ys,
++                    float* GGML_RESTRICT out) {
++    const __vector unsigned char zero8 = vec_splats((unsigned char) 0);
++    const __vector unsigned char bitm16 = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
++    const uint64_t rep = 0x0101010101010101ull;
++    float sumf[T];
++    for (int t = 0; t < T; ++t) sumf[t] = 0.0f;
++    for (int i = 0; i < nb; ++i) {
++        __vector signed int acc[T];
++        for (int t = 0; t < T; ++t) acc[t] = vec_splats((signed int) 0);
++        const uint8_t* qs = x[i].qs;
++        const uint8_t* signs = qs + QK_K / 8;
++        const uint8_t* qh = x[i].qh;
++        const uint8_t* sc = x[i].scales;
++        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
++            uint64_t g[4];
++            for (int l = 0; l < 4; ++l) {
++                const unsigned idx = (unsigned) (qs[l] | (((unsigned) qh[ib32] << (8 - 2 * l)) & 0x300));
++                g[l] = iq2s_grid[idx];
++            }
++            const uint8_t s0 = signs[0], s1 = signs[1], s2 = signs[2], s3 = signs[3];
++            __vector unsigned long long gp01 = {g[0], g[1]};
++            __vector unsigned char gu01 = (__vector unsigned char) gp01;
++            __vector unsigned long long su01 = {(uint64_t) s0 * rep, (uint64_t) s1 * rep};
++            __vector unsigned char sm01 = (__vector unsigned char) su01;
++            __vector __bool char neg01 = vec_cmpne(vec_and(sm01, bitm16), zero8);
++            __vector unsigned char wu01 = vec_sel(gu01, vec_sub(zero8, gu01), neg01);
++            const __vector signed char w01 = (__vector signed char) wu01;
++            __vector unsigned long long gp23 = {g[2], g[3]};
++            __vector unsigned char gu23 = (__vector unsigned char) gp23;
++            __vector unsigned long long su23 = {(uint64_t) s2 * rep, (uint64_t) s3 * rep};
++            __vector unsigned char sm23 = (__vector unsigned char) su23;
++            __vector __bool char neg23 = vec_cmpne(vec_and(sm23, bitm16), zero8);
++            __vector unsigned char wu23 = vec_sel(gu23, vec_sub(zero8, gu23), neg23);
++            const __vector signed char w23 = (__vector signed char) wu23;
++            const __vector signed short lsv1 = vec_splats((signed short) (1 + 2 * (sc[ib32] & 0xf)));
++            const __vector signed short lsv2 = vec_splats((signed short) (1 + 2 * (sc[ib32] >> 4)));
++            for (int t = 0; t < T; ++t) {
++                const block_q8_K* yt = ys[t] + i;
++                const signed char* q8 = (const signed char*) yt->qs + 32 * ib32;
++                const __vector signed char ql = vec_xl(0, q8);
++                const __vector signed char qh8 = vec_xl(16, q8);
++                const __vector signed short p01 = vec_add(vec_mule(w01, ql), vec_mulo(w01, ql));
++                const __vector signed short p23 = vec_add(vec_mule(w23, qh8), vec_mulo(w23, qh8));
++                acc[t] = vec_msum(p01, lsv1, acc[t]);
++                acc[t] = vec_msum(p23, lsv2, acc[t]);
++            }
++            qs += 4;
++            signs += 4;
++        }
++        for (int t = 0; t < T; ++t) {
++            const block_q8_K* yt = ys[t] + i;
++            const int bsum = hsum_i32x4(acc[t]);
++            sumf[t] += fp16_to_fp32(x[i].d) * yt->d * (float) bsum;
++        }
++    }
++    for (int t = 0; t < T; ++t) out[t] = 0.125f * sumf[t];
++}
++
++template <int T>
++void iq2_s_run_row_mt(int nb, const block_iq2_s* wr, const void* const* acts, int r, float scale, float* const* out) {
++    const block_q8_K* ys[T];
++    for (int t = 0; t < T; ++t) ys[t] = (const block_q8_K*) acts[t];
++    float v[T];
++    iq2_s_row_mt_T<T>(nb, wr, ys, v);
++    for (int t = 0; t < T; ++t) out[t][r] = v[t] * scale;
++}
++
++#define BASALT_PPC_ROWS_IMPL(FN, WT, NB, WB, ROW_BYTES, ACTS, NT, OUT, R0, R1, SCALE) \
++    for (int r = (R0); r < (R1); ++r) { \
++        const WT* wr = (const WT*) ((WB) + (size_t) r * (ROW_BYTES)); \
++        for (int t = 0; t < (NT); t += 8) { \
++            const int chunk = ((NT) - t < 8) ? ((NT) - t) : 8; \
++            switch (chunk) { \
++                case 8: FN<8>((NB), wr, (ACTS) + t, r, (SCALE), (OUT) + t); break; \
++                case 7: FN<7>((NB), wr, (ACTS) + t, r, (SCALE), (OUT) + t); break; \
++                case 6: FN<6>((NB), wr, (ACTS) + t, r, (SCALE), (OUT) + t); break; \
++                case 5: FN<5>((NB), wr, (ACTS) + t, r, (SCALE), (OUT) + t); break; \
++                case 4: FN<4>((NB), wr, (ACTS) + t, r, (SCALE), (OUT) + t); break; \
++                case 3: FN<3>((NB), wr, (ACTS) + t, r, (SCALE), (OUT) + t); break; \
++                case 2: FN<2>((NB), wr, (ACTS) + t, r, (SCALE), (OUT) + t); break; \
++                default: FN<1>((NB), wr, (ACTS) + t, r, (SCALE), (OUT) + t); break; \
++            } \
++        } \
++    }
++
++#endif
++
++}  // namespace
++
++bool ppc_mt_supported(int type) {
++#if defined(__POWER9_VECTOR__)
++    return type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M || type == GGML_TYPE_IQ2_XXS ||
++           type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S;
++#else
++    (void) type;
++    return false;
++#endif
++}
++
++void ppc_mt_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* acts, int nt, float* const* out,
++                 int r0, int r1, float scale) {
++#if defined(__POWER9_VECTOR__)
++    if (nt <= 0 || r0 >= r1) return;
++    const int nb = n / QK_K;
++    switch (type) {
++        case GGML_TYPE_IQ1_S:
++            BASALT_PPC_ROWS_IMPL(iq1_s_run_row_mt, block_iq1_s, nb, w, row_bytes, acts, nt, out, r0, r1, scale);
++            break;
++        case GGML_TYPE_IQ1_M:
++            BASALT_PPC_ROWS_IMPL(iq1_m_run_row_mt, block_iq1_m, nb, w, row_bytes, acts, nt, out, r0, r1, scale);
++            break;
++        case GGML_TYPE_IQ2_XXS:
++            BASALT_PPC_ROWS_IMPL(iq2_xxs_run_row_mt, block_iq2_xxs, nb, w, row_bytes, acts, nt, out, r0, r1, scale);
++            break;
++        case GGML_TYPE_IQ2_XS:
++            BASALT_PPC_ROWS_IMPL(iq2_xs_run_row_mt, block_iq2_xs, nb, w, row_bytes, acts, nt, out, r0, r1, scale);
++            break;
++        case GGML_TYPE_IQ2_S:
++            BASALT_PPC_ROWS_IMPL(iq2_s_run_row_mt, block_iq2_s, nb, w, row_bytes, acts, nt, out, r0, r1, scale);
++            break;
++        default:
++            break;
++    }
++#else
++    (void) type; (void) w; (void) row_bytes; (void) n; (void) acts; (void) nt; (void) out; (void) r0; (void) r1;
++    (void) scale;
++#endif
++}
++
++}  // namespace basalt::kernels::cpu
+diff --git a/src/kernels/cuda/fp8_gemm.cu b/src/kernels/cuda/fp8_gemm.cu
+index 4e090eec2..84b07be0f 100644
+--- a/src/kernels/cuda/fp8_gemm.cu
++++ b/src/kernels/cuda/fp8_gemm.cu
+@@ -1,5 +1,6 @@
+ // src/kernels/cuda/fp8_gemm.cu - see include/basalt/kernels/fp8_gemm.hpp.  NInfer's row-scaled A8 TMA GEMM and its
+ // activation quantizer (ninfer src/ops/linear/kernels/fp8/fp8_a8.cu, fp8_a8_tma_mma.cuh; Apache-2.0).
++#include "basalt/core/cuda_compat.hpp"
+ #include "basalt/log.hpp"
+ #include "basalt/kernels/fp8_gemm.hpp"
+ #include "basalt/kernels/fp8_tma/fp8_gemm.cuh"
+@@ -19,7 +20,7 @@ EncodeFn encode_fn() {
+     static const EncodeFn f = [] {
+         void* fp = nullptr;
+         cudaDriverEntryPointQueryResult q{};
+-        if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fp, 12000, cudaEnableDefault, &q) != cudaSuccess ||
++        if (basalt_cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fp, 12000, cudaEnableDefault, &q) != cudaSuccess ||
+             q != cudaDriverEntryPointSuccess) {
+             cudaGetLastError();
+             return (EncodeFn) nullptr;
+diff --git a/src/kernels/cuda/window_gemm.cu b/src/kernels/cuda/window_gemm.cu
+index 25c7c100d..af7bcfd6b 100644
+--- a/src/kernels/cuda/window_gemm.cu
++++ b/src/kernels/cuda/window_gemm.cu
+@@ -1,6 +1,7 @@
+ // src/kernels/cuda/window_gemm.cu - see include/basalt/kernels/window_gemm.hpp: the activation packs, the plan and the
+ // dispatch to the kernel instantiations (window_gemm_f8.cu, window_gemm_nvfp4.cu).
+ // Adapted from Infernix (Ian Ranson and contributors), Apache-2.0: see THIRD_PARTY_LICENSES.
++#include "basalt/core/cuda_compat.hpp"
+ #include "window_gemm_kernels.hpp"
+ #include "window_gemm_v70.hpp"
+ 
+@@ -343,7 +344,7 @@ EncodeFn encode_fn() {
+     static const EncodeFn f = [] {
+         void* q = nullptr;
+         cudaDriverEntryPointQueryResult r{};
+-        if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &q, 12000, cudaEnableDefault, &r) != cudaSuccess ||
++        if (basalt_cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &q, 12000, cudaEnableDefault, &r) != cudaSuccess ||
+             r != cudaDriverEntryPointSuccess) {
+             cudaGetLastError();
+             return (EncodeFn) nullptr;
+diff --git a/src/models/deepseek41/model.hpp b/src/models/deepseek41/model.hpp
+index 1fcc2df84..95c93efef 100644
+--- a/src/models/deepseek41/model.hpp
++++ b/src/models/deepseek41/model.hpp
+@@ -55,7 +55,7 @@ inline void dense_f32(const DevTensor& w, const float* x, void* scratch_q8_1, fl
+ class DsparkDrafter;
+ 
+ /// The most second cards whose expert tiers a start uses (gpu-mode peer takes no more cards than the main card and these).
+-constexpr int kMaxSecondCards = 4;
++constexpr int kMaxSecondCards = 5;   // ppc64le port: 6 cards total (1 primary + 5 second cards)
+ 
+ /// The drafter's weights ride with the card that runs it (context_policy.hpp's choose_drafter_card): its scratch takes
+ /// this much beside them whatever the session count.
+diff --git a/src/models/museglimmer/kernels/attn_prompt.cu b/src/models/museglimmer/kernels/attn_prompt.cu
+index fd6b7b6e8..21ee03e77 100644
+--- a/src/models/museglimmer/kernels/attn_prompt.cu
++++ b/src/models/museglimmer/kernels/attn_prompt.cu
+@@ -9,6 +9,7 @@
+ // The m16n8k16 fragment use (the scores' accumulators reused as the probabilities' A fragments, keys and values through
+ // ldmatrix) follows FlashAttention-2 as llama.cpp's fattn-mma-f16 lays it out (MIT). The softmax is online, in fp32,
+ // base 2 (the hardware's ex2); a row's output is multiplied by sigmoid of its gate as it is stored.
++#include "basalt/core/cuda_compat.hpp"
+ #include "basalt/kernels/pdl.hpp"
+ #include "basalt/models/museglimmer/kernels.hpp"
+ #include "kv_fp4.cuh"
+@@ -476,7 +477,7 @@ EncodeFn encode_fn() {
+     static const EncodeFn f = [] {
+         void* q = nullptr;
+         cudaDriverEntryPointQueryResult r{};
+-        if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &q, 12000, cudaEnableDefault, &r) != cudaSuccess ||
++        if (basalt_cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &q, 12000, cudaEnableDefault, &r) != cudaSuccess ||
+             r != cudaDriverEntryPointSuccess) {
+             cudaGetLastError();
+             return (EncodeFn) nullptr;
+diff --git a/src/models/qwen4exp/kernels/hc_fused.cu b/src/models/qwen4exp/kernels/hc_fused.cu
+index ec71c7fc2..ba4fcaa38 100644
+--- a/src/models/qwen4exp/kernels/hc_fused.cu
++++ b/src/models/qwen4exp/kernels/hc_fused.cu
+@@ -3,6 +3,7 @@
+ // Built WITHOUT fast math, like fused_gr.cu, so the hc arithmetic below is fused_gr.cu's expressions compiled the
+ // same way.  The router part reproduces kernels built WITH fast math (the MMVF GEMV and the native top-10): those
+ // operations are spelled out as the flush-to-zero PTX instructions that build emits.
++#include "basalt/core/cuda_compat.hpp"
+ #include "basalt/core/cuda_cc.hpp"
+ #include "basalt/core/device_copy.hpp"
+ #include "basalt/kernels/volta_card.hpp"
+@@ -87,7 +88,7 @@ EncodeFn encode_fn() {
+     static const EncodeFn f = [] {
+         void* p = nullptr;
+         cudaDriverEntryPointQueryResult q{};
+-        if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &p, 12000, cudaEnableDefault, &q) != cudaSuccess ||
++        if (basalt_cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &p, 12000, cudaEnableDefault, &q) != cudaSuccess ||
+             q != cudaDriverEntryPointSuccess) {
+             cudaGetLastError();
+             return (EncodeFn) nullptr;
+diff --git a/src/platform/cpu.cpp b/src/platform/cpu.cpp
+index 98e81cda5..201aba040 100644
+--- a/src/platform/cpu.cpp
++++ b/src/platform/cpu.cpp
+@@ -520,6 +520,8 @@ CpuInfo cpu_info() {
+         text += '\n';
+         if (line.empty()) flush();
+         else if (line.rfind("model name", 0) == 0 && info.name.empty()) info.name = value(line);
++        else if (line.rfind("cpu", 0) == 0 && (line.size() > 3 && line[3] == ' ' || line.size() > 3 && line[3] == '\t') &&
++                 info.name.empty()) info.name = value(line);   // POWER / ppc64le: `cpu : POWER9 ...`
+         else if (line.rfind("physical id", 0) == 0) pkg = value(line);
+         else if (line.rfind("core id", 0) == 0) core = value(line);
+     }
+diff --git a/src/prefill/fp4_dense.cu b/src/prefill/fp4_dense.cu
+index faf91ccc5..fd68b80fb 100644
+--- a/src/prefill/fp4_dense.cu
++++ b/src/prefill/fp4_dense.cu
+@@ -11,6 +11,7 @@
+ // asked for a few stages before the K loop ends), the consumers write their rounded values into the tile and TMA
+ // stores write it out, so no thread waits on a load or a store of its own; the tile's token scales are copied into
+ // shared memory at the block's start for the same reason.  FP32 outputs go straight from the accumulators.
++#include "basalt/core/cuda_compat.hpp"
+ #include "basalt/kernels/volta_sm100.hpp"
+ #include "basalt/prefill/fp4_dense.hpp"
+ 
+@@ -669,7 +670,7 @@ EncodeFn encode_fn() {
+     static const EncodeFn f = [] {
+         void* q = nullptr;
+         cudaDriverEntryPointQueryResult r{};
+-        if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &q, 12000, cudaEnableDefault, &r) != cudaSuccess ||
++        if (basalt_cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &q, 12000, cudaEnableDefault, &r) != cudaSuccess ||
+             r != cudaDriverEntryPointSuccess) {
+             cudaGetLastError();
+             return (EncodeFn) nullptr;
+diff --git a/src/prefill/fp8_gemm.cu b/src/prefill/fp8_gemm.cu
+index d924f6417..36e4a5b7b 100644
+--- a/src/prefill/fp8_gemm.cu
++++ b/src/prefill/fp8_gemm.cu
+@@ -17,6 +17,7 @@
+ // ends), the consumers write their rounded values into the tile and TMA stores write it out, so no thread waits on a
+ // load or a store of its own; the tile's token scales are copied into shared memory at the block's start for the same
+ // reason.  FP32 outputs go straight from the accumulators.
++#include "basalt/core/cuda_compat.hpp"
+ #include "basalt/kernels/volta_sm100.hpp"
+ #include "basalt/prefill/fp8_gemm.hpp"
+ 
+@@ -470,7 +471,7 @@ EncodeFn encode_fn() {
+     static const EncodeFn f = [] {
+         void* fp = nullptr;
+         cudaDriverEntryPointQueryResult q{};
+-        if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fp, 12000, cudaEnableDefault, &q) != cudaSuccess ||
++        if (basalt_cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fp, 12000, cudaEnableDefault, &q) != cudaSuccess ||
+             q != cudaDriverEntryPointSuccess) {
+             cudaGetLastError();
+             return (EncodeFn) nullptr;
+diff --git a/src/prefill/i8_gemm.cu b/src/prefill/i8_gemm.cu
+index e17964816..20d673ac7 100644
+--- a/src/prefill/i8_gemm.cu
++++ b/src/prefill/i8_gemm.cu
+@@ -4,6 +4,7 @@
+ // activations and the weights through an mbarrier ring, the consumer warps ping-pong their ldmatrix fragments over the
+ // k32 steps of a stage and accumulate the whole K in registers; the token and row scales are applied once at the end.
+ // Here on the int8 mma (m16n8k32 s8, int32 accumulators: exact over any K the models have).
++#include "basalt/core/cuda_compat.hpp"
+ #include "basalt/prefill/i8_gemm.hpp"
+ #include "basalt/prefill/i8_rows.cuh"
+ 
+@@ -525,7 +526,7 @@ EncodeFn encode_fn() {
+     static const EncodeFn f = [] {
+         void* fp = nullptr;
+         cudaDriverEntryPointQueryResult q{};
+-        if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fp, 12000, cudaEnableDefault, &q) != cudaSuccess ||
++        if (basalt_cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fp, 12000, cudaEnableDefault, &q) != cudaSuccess ||
+             q != cudaDriverEntryPointSuccess) {
+             cudaGetLastError();
+             return (EncodeFn) nullptr;
+diff --git a/src/prefill/mmq/mmq_host.cu b/src/prefill/mmq/mmq_host.cu
+index b23610a65..8bdffa06b 100644
+--- a/src/prefill/mmq/mmq_host.cu
++++ b/src/prefill/mmq/mmq_host.cu
+@@ -1,5 +1,6 @@
+ // The host side of the MMQ kernels: error reporting, the properties of each device and the cache of scratch buffers
+ // that the stream-k fixup of a launch takes from, and the explicit load of a kernel.
++#include "basalt/core/cuda_compat.hpp"
+ #include "mmq_common.cuh"
+ #include "basalt/core/device.hpp"
+ #include "basalt/core/on_device.hpp"
+@@ -45,7 +46,7 @@ void ggml_cuda_func_load(const void * symbol) {
+     static const Load load = [] {
+         void * p = nullptr;
+         cudaDriverEntryPointQueryResult q{};
+-        if (cudaGetDriverEntryPointByVersion("cuFuncLoad", &p, 12040, cudaEnableDefault, &q) != cudaSuccess ||
++        if (basalt_cudaGetDriverEntryPointByVersion("cuFuncLoad", &p, 12040, cudaEnableDefault, &q) != cudaSuccess ||
+             q != cudaDriverEntryPointSuccess) {
+             (void) cudaGetLastError();
+             p = nullptr;
+diff --git a/src/prefill/moe_fp4_tma.cuh b/src/prefill/moe_fp4_tma.cuh
+index 610012513..80b98eaaf 100644
+--- a/src/prefill/moe_fp4_tma.cuh
++++ b/src/prefill/moe_fp4_tma.cuh
+@@ -2,6 +2,7 @@
+ // consumer warps, the tensor maps, the persistent task walk and the launch.
+ #pragma once
+ 
++#include "basalt/core/cuda_compat.hpp"
+ #include "moe_fp4_common.cuh"
+ 
+ #include <cuda.h>
+@@ -350,7 +351,7 @@ EncodeFn encode_fn() {
+     static const EncodeFn f = [] {
+         void* q = nullptr;
+         cudaDriverEntryPointQueryResult r{};
+-        if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &q, 12000, cudaEnableDefault, &r) != cudaSuccess ||
++        if (basalt_cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &q, 12000, cudaEnableDefault, &r) != cudaSuccess ||
+             r != cudaDriverEntryPointSuccess) {
+             cudaGetLastError();
+             return (EncodeFn) nullptr;
+@@ -367,7 +368,7 @@ ErrorNameFn error_name_fn() {
+     static const ErrorNameFn f = [] {
+         void* q = nullptr;
+         cudaDriverEntryPointQueryResult r{};
+-        if (cudaGetDriverEntryPointByVersion("cuGetErrorName", &q, 12000, cudaEnableDefault, &r) != cudaSuccess ||
++        if (basalt_cudaGetDriverEntryPointByVersion("cuGetErrorName", &q, 12000, cudaEnableDefault, &r) != cudaSuccess ||
+             r != cudaDriverEntryPointSuccess) {
+             cudaGetLastError();
+             return (ErrorNameFn) nullptr;
+diff --git a/src/prefill/mx8_dense.cu b/src/prefill/mx8_dense.cu
+index 614e3401f..2fe6cdd7e 100644
+--- a/src/prefill/mx8_dense.cu
++++ b/src/prefill/mx8_dense.cu
+@@ -18,6 +18,7 @@
+ // reads it.
+ //
+ // The ldmatrix, mbarrier and TMA primitives are fp8_tma/common.cuh's.
++#include "basalt/core/cuda_compat.hpp"
+ #include "basalt/prefill/mx8_dense.hpp"
+ 
+ #include "basalt/kernels/fp8_tma/common.cuh"
+@@ -415,7 +416,7 @@ EncodeFn encode_fn() {
+     static const EncodeFn f = [] {
+         void* fp = nullptr;
+         cudaDriverEntryPointQueryResult q{};
+-        if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fp, 12000, cudaEnableDefault, &q) != cudaSuccess ||
++        if (basalt_cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fp, 12000, cudaEnableDefault, &q) != cudaSuccess ||
+             q != cudaDriverEntryPointSuccess) {
+             cudaGetLastError();
+             return (EncodeFn) nullptr;
+diff --git a/src/prefill/q8_gemm.cu b/src/prefill/q8_gemm.cu
+index 2cbfa5178..e2620f9f7 100644
+--- a/src/prefill/q8_gemm.cu
++++ b/src/prefill/q8_gemm.cu
+@@ -5,6 +5,7 @@
+ //   (persist_stage).
+ // - Smaller / narrower shapes: 2-CTA/SM warp-specialized 64x64 TMA kernel (35 KiB SMEM, ldmatrix.x4 A & B, 0 spills).
+ // - Quantizer: vectorized 128-element warp quantizer (4 blocks of 32 floats per warp via float4/char4).
++#include "basalt/core/cuda_compat.hpp"
+ #include "basalt/prefill/q8_gemm.hpp"
+ #include "basalt/kernels/volta_sm100.hpp"
+ 
+@@ -617,7 +618,7 @@ EncodeFn encode_fn() {
+     static const EncodeFn f = []() -> EncodeFn {
+         void* fp = nullptr;
+         cudaDriverEntryPointQueryResult st{};
+-        if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fp, 12000, cudaEnableDefault, &st) !=
++        if (basalt_cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fp, 12000, cudaEnableDefault, &st) !=
+                 cudaSuccess ||
+             !fp)
+             return nullptr;
+diff --git a/src/vision/gemm_cpu_ppc.cpp b/src/vision/gemm_cpu_ppc.cpp
+new file mode 100644
+index 000000000..a7cee6b17
+--- /dev/null
++++ b/src/vision/gemm_cpu_ppc.cpp
+@@ -0,0 +1,121 @@
++// src/vision/gemm_cpu_ppc.cpp - see gemm_cpu.hpp.  The ppc64le (POWER9) build of gemm_cpu.cpp: scalar fp32 products,
++// threaded over 4-column tiles, with the bf16 weights widened to fp32 per tile. The same interface as the AVX2 and
++// NEON files.
++#include "gemm_cpu.hpp"
++
++#include "cpu_pool.hpp"
++
++#include "basalt/platform/compiler.hpp"
++
++#include <algorithm>
++#include <cstddef>
++#include <cstring>
++#include <utility>
++#include <vector>
++
++namespace basalt::vision {
++
++namespace {
++
++inline float bf16_round(float f) {
++    uint32_t u;
++    std::memcpy(&u, &f, 4);
++    u = (u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u;
++    std::memcpy(&f, &u, 4);
++    return f;
++}
++
++// Y rows [m0, m0 + ROWS) x columns [n0, n0 + ncols): 4 weight row pointers in wrows
++template <int ROWS>
++void tile_rows(const float* X, const float* const wrows[4], float* Y, int m0, int n0, int ncols, int N, int K) {
++    float acc[ROWS][4] = {};
++    int k = 0;
++    for (; k + 4 <= K; k += 4) {
++        float w0[4][4];
++        for (int j = 0; j < 4; ++j)
++            for (int u = 0; u < 4; ++u) w0[j][u] = wrows[j][k + u];
++        for (int i = 0; i < ROWS; ++i) {
++            const float* xr = X + (size_t) (m0 + i) * K + k;
++            for (int j = 0; j < 4; ++j)
++                acc[i][j] += xr[0] * w0[j][0] + xr[1] * w0[j][1] + xr[2] * w0[j][2] + xr[3] * w0[j][3];
++        }
++    }
++    for (int i = 0; i < ROWS; ++i)
++        for (int j = 0; j < ncols; ++j) {
++            float s = acc[i][j];
++            for (int kk = k; kk < K; ++kk) s += X[(size_t) (m0 + i) * K + kk] * wrows[j][kk];
++            Y[(size_t) (m0 + i) * N + n0 + j] = s;
++        }
++}
++
++void run_col_tile(const float* X, const float* const wrows[4], float* Y, int M, int n0, int nc, int N, int K) {
++    int m0 = 0;
++    for (; m0 + 2 <= M; m0 += 2) tile_rows<2>(X, wrows, Y, m0, n0, nc, N, K);
++    if (m0 < M) tile_rows<1>(X, wrows, Y, m0, n0, nc, N, K);
++}
++
++template <class Work>
++void dispatch_tiles(int N, int threads, Work&& work) {
++    vision_parallel_for((N + 3) / 4, threads, std::forward<Work>(work));
++}
++
++}  // namespace
++
++bool cpu_has_bf16() { return false; }
++void gemm_bf16_avx512(const float* X, const uint16_t* W, float* Y, int M, int N, int K, int threads) {
++    gemm_bf16w(X, W, Y, M, N, K, threads, true);
++}
++
++void gemm_bf16w(const float* X, const uint16_t* W, float* Y, int M, int N, int K, int threads, bool round_x) {
++    if (M <= 0 || N <= 0 || K < 0) return;
++    if (K == 0) {
++        std::fill_n(Y, static_cast<size_t>(M) * N, 0.0f);
++        return;
++    }
++    if (round_x) {
++        const size_t total = static_cast<size_t>(M) * K;
++        thread_local std::vector<float> xr;
++        if (xr.size() < total) xr.resize(total);
++        for (size_t i = 0; i < total; ++i) xr[i] = bf16_round(X[i]);
++        X = xr.data();
++    }
++    dispatch_tiles(N, threads, [&](int a, int b) {
++        const size_t wf_need = static_cast<size_t>(4) * K;
++        thread_local std::vector<float> wf;
++        if (wf.size() < wf_need) wf.resize(wf_need);
++        for (int t = a; t < b; ++t) {
++            const int n0 = t * 4, nc = std::min(4, N - n0);
++            const float* wrows[4] = {};
++            for (int j = 0; j < nc; ++j) {
++                const uint16_t* w = W + (size_t) (n0 + j) * K;
++                float* dst = wf.data() + (size_t) j * K;
++                for (int k = 0; k < K; ++k) {
++                    const uint32_t u = (uint32_t) w[k] << 16;
++                    std::memcpy(dst + k, &u, 4);
++                }
++                wrows[j] = dst;
++            }
++            const float* last_row = wf.data() + (size_t) (nc - 1) * K;
++            for (int j = nc; j < 4; ++j) wrows[j] = last_row;
++            run_col_tile(X, wrows, Y, M, n0, nc, N, K);
++        }
++    });
++}
++
++void gemm_f32w(const float* X, const float* W, float* Y, int M, int N, int K, int threads) {
++    if (M <= 0 || N <= 0 || K < 0) return;
++    if (K == 0) {
++        std::fill_n(Y, static_cast<size_t>(M) * N, 0.0f);
++        return;
++    }
++    dispatch_tiles(N, threads, [&](int a, int b) {
++        for (int t = a; t < b; ++t) {
++            const int n0 = t * 4, nc = std::min(4, N - n0);
++            const float* wrows[4];
++            for (int j = 0; j < 4; ++j) wrows[j] = W + (size_t) (n0 + std::min(j, nc - 1)) * K;
++            run_col_tile(X, wrows, Y, M, n0, nc, N, K);
++        }
++    });
++}
++
++}  // namespace basalt::vision
+diff --git a/src/vision/mmproj.cpp b/src/vision/mmproj.cpp
+index f06f98427..eb9a08347 100644
+--- a/src/vision/mmproj.cpp
++++ b/src/vision/mmproj.cpp
+@@ -35,6 +35,35 @@ struct Cursor {
+     }
+ };
+ 
++float fp16_to_fp32(uint16_t h) {
++    const uint32_t sign = (uint32_t) (h & 0x8000u) << 16;
++    uint32_t exp = (h >> 10) & 0x1fu, mant = h & 0x3ffu, bits = 0;
++    if (exp == 0) {
++        if (mant == 0) bits = sign;
++        else {
++            exp = 1;
++            while ((mant & 0x400u) == 0) { mant <<= 1; --exp; }
++            mant &= 0x3ffu;
++            bits = sign | ((exp + 127 - 15) << 23) | (mant << 13);
++        }
++    } else if (exp == 31) {
++        bits = sign | 0x7f800000u | (mant << 13);
++    } else {
++        bits = sign | ((exp + 127 - 15) << 23) | (mant << 13);
++    }
++    float f = 0.f;
++    std::memcpy(&f, &bits, 4);
++    return f;
++}
++
++uint16_t fp32_to_bf16(float v) {
++    uint32_t u = 0;
++    std::memcpy(&u, &v, 4);
++    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t) ((u >> 16) | 0x0040u);
++    const uint32_t lsb = (u >> 16) & 1u;
++    return (uint16_t) ((u + 0x7fffu + lsb) >> 16);
++}
++
+ size_t scalar_size(uint32_t t) {
+     switch (t) {
+         case 0: case 1: case 7: return 1;
+@@ -98,6 +127,8 @@ Value read_value(Cursor& c, uint32_t t, int depth = 0) {
+ }  // namespace
+ 
+ void Mmproj::release() {
++    for (void* p : owned_) std::free(p);
++    owned_.clear();
+     if (map_ && !mapped_) basalt::platform::free_aligned(map_);
+     mapping_.reset();
+     mapped_ = false;
+@@ -265,13 +296,37 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
+         r.name = t.name;
+         r.type = t.type;
+         r.ne = t.ne;
+-        const size_t esz = t.type == 0 ? 4 : (t.type == 1 || t.type == 30) ? 2 : 0;
+-        if (esz == 0) return fail("tensor " + t.name + " has an unsupported type " + std::to_string(t.type));
+         uint64_t elems = 1;
+         for (int64_t d : r.ne) {
+             if (d <= 0 || (uint64_t) d > UINT64_MAX / elems) return fail("tensor " + t.name + " has invalid dimensions");
+             elems *= (uint64_t) d;
+         }
++        // Q8_0 (ggml type 8): 32 values as one fp16 scale and 32 int8 codes.  The encoders read BF16 matrices, so decode
++        // such tensors once here into an owned BF16 buffer (3.76 bytes a value in the file, 2 in memory more than Q8_0).
++        if (t.type == 8) {
++            if (elems % 32 != 0) return fail("tensor " + t.name + " has a Q8_0 row that is not a multiple of 32");
++            const uint64_t raw = elems / 32 * 34;
++            if (t.off > avail || raw > avail - t.off) return fail("tensor " + t.name + " runs past the end of the file");
++            if (elems > SIZE_MAX / 2) return fail("tensor " + t.name + " is too large");
++            uint16_t* dst = (uint16_t*) std::malloc((size_t) elems * 2);
++            if (!dst) return fail("out of memory decoding tensor " + t.name);
++            owned_.push_back(dst);
++            const uint8_t* src = base + data0 + (size_t) t.off;
++            for (uint64_t i = 0; i < elems; i += 32) {
++                uint16_t hbits = 0;
++                std::memcpy(&hbits, src, 2);
++                const float d = fp16_to_fp32(hbits);
++                for (int k = 0; k < 32; ++k) dst[i + (uint64_t) k] = fp32_to_bf16(d * (float) (int8_t) src[2 + k]);
++                src += 34;
++            }
++            r.type = 30;
++            r.bytes = (size_t) (elems * 2);
++            r.data = dst;
++            tensors_[t.name] = std::move(r);
++            continue;
++        }
++        const size_t esz = t.type == 0 ? 4 : (t.type == 1 || t.type == 30) ? 2 : 0;
++        if (esz == 0) return fail("tensor " + t.name + " has an unsupported type " + std::to_string(t.type));
+         if (elems > avail / esz) return fail("tensor " + t.name + " runs past the end of the file");
+         r.bytes = (size_t) (elems * esz);
+         if (t.off > avail || (uint64_t) r.bytes > avail - t.off)
+diff --git a/tools/convert/convert.py b/tools/convert/convert.py
+index 6a67f03c3..bdcfb4981 100644
+--- a/tools/convert/convert.py
++++ b/tools/convert/convert.py
+@@ -288,6 +288,11 @@ def convert(a) -> None:
+     dry = getattr(a, "dry_run", False)
+     try:
+         paths = source_paths(a.gguf)
++        if getattr(a, "engram", None):
++            ep = Path(a.engram)
++            if not ep.is_file():
++                die(f"missing input: {ep}")
++            paths = paths + [ep] if ep not in paths else paths
+     except S.ConvertError as e:
+         die(str(e))
+     arch = A.for_architecture(source_architecture(paths[0]))
+@@ -614,6 +619,9 @@ def main():
+                          "else from the checkpoint or the GGUF")
+     ap.add_argument("--gguf", action="append", metavar="FILE",
+                     help="the model's GGUF: shard 1 of a split model (the others are found beside it), or repeat per shard")
++    ap.add_argument("--engram", metavar="FILE",
++                    help="deepseek41: standalone Engram table GGUF (e.g. DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf) when the "
++                         "main shards do not carry per_layer_token_embd.weight")
+     ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision)")
+     ap.add_argument("--hf-dir", metavar="DIR", help="hy_v4_flash: the tencent/Hy4-flash directory (LICENSE, config.json)")
+     ap.add_argument("--verify", metavar="PACK.basalt", help="read PACK back against its source --gguf and report; writes nothing")
+diff --git a/tools/convert/model_sections.py b/tools/convert/model_sections.py
+index 795e29d20..5e40de505 100644
+--- a/tools/convert/model_sections.py
++++ b/tools/convert/model_sections.py
+@@ -115,26 +115,29 @@ def expand_shards(first: pathlib.Path) -> list[pathlib.Path]:
+ 
+ 
+ def check_split(files) -> None:
+-    """The split keys as the engine checks them: shard 1 carries the metadata and every shard declares split.count / split.no consistently."""
+-    n = len(files)
+-    meta0 = files[0].metadata
+-    if n == 1:
+-        if int(meta0.get("split.count", 1)) > 1:
++    """The split keys as the engine checks them: shard 1 carries the metadata and every shard declares split.count / split.no consistently.
++    Trailing sidecar files (a standalone Engram GGUF passed with --engram) may follow the declared shards."""
++    n0 = int(files[0].metadata.get("split.count", 1)) if len(files) > 1 else 1
++    if len(files) == 1 or n0 == 1:
++        meta0 = files[0].metadata
++        if len(files) == 1 and int(meta0.get("split.count", 1)) > 1:
+             raise ConvertError(f"{files[0].path.name} is shard 1 of {meta0['split.count']}, but its name has no "
+                                "-00001-of-0000N.gguf to find the others by")
+         return
++    shards = files[:n0]
++    meta0 = shards[0].metadata
+     if "general.architecture" not in meta0:
+-        raise ConvertError(f"{files[0].path.name} has no general.architecture; the first shard of a split model "
++        raise ConvertError(f"{shards[0].path.name} has no general.architecture; the first shard of a split model "
+                            "carries the metadata")
+     total = meta0.get("split.tensors.count")
+-    for i, g in enumerate(files):
++    for i, g in enumerate(shards):
+         md = g.metadata
+-        if md.get("split.count") != n or md.get("split.no") != i or \
++        if md.get("split.count") != n0 or md.get("split.no") != i or \
+                 (total is not None and md.get("split.tensors.count") != total):
+-            raise ConvertError(f"{g.path.name} does not declare itself shard {i + 1} of {n} of this model "
++            raise ConvertError(f"{g.path.name} does not declare itself shard {i + 1} of {n0} of this model "
+                                "(split.count / split.no / split.tensors.count)")
+-    if total is not None and sum(len(g.tensors) for g in files) != total:
+-        raise ConvertError(f"the {n} shards hold {sum(len(g.tensors) for g in files)} tensors, but "
++    if total is not None and sum(len(g.tensors) for g in shards) != total:
++        raise ConvertError(f"the {n0} shards hold {sum(len(g.tensors) for g in shards)} tensors, but "
+                            f"split.tensors.count is {total}")
+ 
+ 
+diff --git a/tools/vision/CMakeLists.txt b/tools/vision/CMakeLists.txt
+index 65996869b..44a790a78 100644
+--- a/tools/vision/CMakeLists.txt
++++ b/tools/vision/CMakeLists.txt
+@@ -56,8 +56,12 @@ if(BASALT_ARM64)
+   # the NEON matrix product in place of the AVX2 and AVX-512 BF16 ones; preprocess uses its scalar path on Arm64
+   basalt_drop_sources(vision_core "(gemm_cpu(_avx512)?|preprocess_avx2)\\.cpp$")
+   target_sources(vision_core PRIVATE ${VISION_ROOT}/src/vision/gemm_cpu_neon.cpp)
++elseif(BASALT_PPC64)
++  # the scalar matrix product in place of the AVX2 and AVX-512 BF16 ones; preprocess uses its scalar path on ppc64le
++  basalt_drop_sources(vision_core "(gemm_cpu(_avx512)?|preprocess_avx2)\\.cpp$")
++  target_sources(vision_core PRIVATE ${VISION_ROOT}/src/vision/gemm_cpu_ppc.cpp)
+ endif()
+-if(NOT BASALT_ARM64)
++if(NOT BASALT_ARM64 AND NOT BASALT_PPC64)
+   if(MSVC)
+     # /arch: selects the baseline; the intrinsics used below are available to a function that uses them either way.
+     set_source_files_properties(${VISION_ROOT}/src/vision/gemm_cpu.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")

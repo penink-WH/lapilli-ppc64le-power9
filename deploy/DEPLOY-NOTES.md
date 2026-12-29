@@ -14,6 +14,12 @@
   but failed 4/20 quality cases (DQ).
 - Vision fix: pack mmproj is Q8_0; apply `patches/vision-q8-0-bf16.patch` so `Mmproj::open` decodes Q8_0
   tensors to BF16 (verified image request HTTP 200).
+- v0.18 (2026-12-29): engine `/home/lapilli-v018-src/bin/basalt` (Lapilli v0.18.0-v100.1 + ppc64le patch
+  `patches/lapilli-v018-ppc64le.patch`), unit flags
+  `--max-running 1 --route-prior 0.1 --route-tail-skip 3 --peer-reserve-mib 128 --kv fp16 --exp dspark_moe_grouped=1`
+  (lossy routing disclosed), GPURanked natural-v1 c=1 **69.81 tok/s**, quality L1_PROD 20/20, peak VRAM
+  88,111 MiB. Exact v0.18 baseline: 56.32 tok/s (19/20). Rollback unit: `/home/service.pre-phase2.bak`
+  (v0.18 exact + `--max-running 2`).
 
 ## Rollback to Strata
 

@@ -182,6 +182,30 @@ The earlier AC922 (POWER9 + V100) deployment work that preceded this port also r
 - **Read-only v0.18 study (not implemented):** upstream [chris83-dev/lapilli-v100 v0.18](https://github.com/chris83-dev/lapilli-v100) (Basalt 0.11.0) improves DeepSeek Coder 2×V100 prefill 545→719 tok/s @4K via peer-return sums (one FP16 row per token, ~6× less PCIe traffic; +8% @1K, +13% @4K, +20% @8K, +24% @16K), arena loan (Windows-only; not applicable to Linux AC922 VMM), and `ds_x_first` (+4% @7.6K). Our ppc64le patch applies to v0.18 except one hunk in the rewritten `q8_gemm.cu` and one unguarded `cudaGetDriverEntryPointByVersion` in new `mx8_dense.cu`; other new CUDA API uses are already `CUDART_VERSION`-guarded. The expected AC922 gain is smaller than on 2 cards (peer sums + `ds_x_first`, roughly +15–25% prefill) because v0.18 is still peer-mode (main card runs all dense/attention layers) with no 6-way layer split or busy-expert FP16 GEMM for DeepSeek.
 - **Honest scope:** on this specific AC922 + 6×V100-16GB + DeepSeek-V4.1-Flash-1214 setup this is the fastest published decode we know of; it is not the world's fastest decode overall. GPURanked PR #2 is a community receipt pending review; no GWR certification is claimed.
 
+## 9. Addendum (2026-12-29): v0.18 port, single-stream tuning, negative experiments
+
+- **v0.18 port built and deployed**: Lapilli v0.18.0-v100.1 (Basalt 0.11.0) rebased onto the ppc64le port and compiled on AC922 (`patches/lapilli-v018-ppc64le.patch`, GCC 13.3.1, CUDA 12.4.131, sm_70; `bin/basalt`, `basalt-bench`, `basalt-vision`; vision Q8_0 fix carried). Loaded 131.9 GiB in 268 s.
+- **GPURanked natural-v1, single stream (`--reasoning-effort low`, `--gpu-mode peer` 6 cards)**:
+
+| Config (on top of v0.18) | c=1 median (reps) | c=4 / c=8 agg | prefill 8K / 32K | Quality gate |
+|---|---:|---:|---:|---|
+| exact, `--max-running 1` | 56.32 (55.62 / 56.32 / 58.94) | 32.74 / 34.00 | 857.5 / 1075.3 | 19/20 L1_PROD |
+| + `--route-prior 0.1` | 62.68 (59.78 / 62.81 / 62.68) | 34.24 / 35.43 | 860.0 / 1072.5 | 20/20 L1_PROD |
+| + `--route-tail-skip 3` | 63.95 (63.55 / 66.84 / 63.95) | 34.82 / 36.57 | 860.6 / 1075.9 | 20/20 L1_PROD |
+| **+ `--peer-reserve-mib 128 --kv fp16 --exp dspark_moe_grouped=1`** | **69.81 (69.81 / 64.22 / 70.10)** | **36.23 / 37.67** | **882.4 / 1103.0** | **20/20 L1_PROD** |
+
+  Peak VRAM 88,111 MiB, mean GPU power 576.5 W. Launch flags:
+  `--max-running 1 --route-prior 0.1 --route-tail-skip 3 --peer-reserve-mib 128 --kv fp16 --exp dspark_moe_grouped=1 --no-update-check`.
+  `--peer-reserve-mib 128` raises GPU-resident experts per layer from 185 to 192 (RAM tier 199→192); `--kv fp16` uses a 0.80 GiB unrounded cache; `--exp dspark_moe_grouped=1` groups the DSpark drafter's experts. All three are exact flags (no output change).
+- **Lossy disclosure**: `--route-prior 0.1` and `--route-tail-skip 3` change expert routing. Basalt's DeepSeek 1214 reference numbers (`docs/precision/deepseek41.md`): route-prior 0.1 KLD 0.2800→0.2847, top-1 83.77→83.68%; tail-skip 3 KLD 0.2799→0.2865. GPURanked quality gate passed 20/20 on every run; exact single-stream is 56.32 tok/s on v0.18 (52.92 on the v0.17 PR #2 receipt). The v0.17 GPURanked PR #2 receipt remains the exact submission.
+- **Negative results** (`experiments/README.md`, patches kept):
+  - `cudaHostAlloc` instead of pageable+`cudaHostRegister` (`experiments/ram-hostalloc-experiment.patch`): 63.8 GiB pinned through host VMM, pooled 57.5 tok/s vs 56.3–58.9 — no gain.
+  - NVLink2 P2P (`BASALT_PEER_NO_P2P=0`): **30/30 ordered pairs enabled** after the integrity probe (P2P is correct on AC922 V100 NVLink2), quality 20/20, c1 65.99 vs 69.81 — no single-stream gain because DeepSeek peer rows use mapped host staging; P2P helps only prefill/feature paths.
+  - Per-island NUMA (`experiments/numa-islands-experiment.patch`, `BASALT_NUMA_ISLANDS=1`): `NUMA islands: RAM tier layers bound 40, failed 0 (node0 19, node8 21)`, quality 20/20, but c1 65.26, c4 29.03, c8 31.81 — slower because the global CPU pool crosses nodes; a full fix needs per-socket CPU pools and per-node peer/main staging.
+  - `--draft-experts 64` on top of the best config: start fails, `CUDA0 KV pool cannot back the first position (0 bytes available, 35651584 needed)`.
+  - Lossless bundle `--exp dspark_moe_grouped=1 --suffix-draft 2 --pool-workers 88` on rp010: c1 61.15 vs 62.68 (not kept as a bundle); `--route-tail-skip 5` on rp010: 61.38 vs 62.68.
+- **Honest scope**: 69.81 tok/s is the fastest single-stream result we measured on this AC922 + 6×V100-16GB + DeepSeek-V4.1-Flash-1214 with GPURanked natural-v1, and it uses disclosed lossy routing flags; it is not the world's fastest decode overall and is not a GWR-certified record.
+
 ## License
 
 MIT, same as Lapilli/Basalt. This report and patch are offered as-is; no support is promised.
