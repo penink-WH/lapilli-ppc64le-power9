@@ -1,0 +1,19 @@
+{
+  "slug": "tesla-v100-sxm2-16gb-deepseek-v4-1-flash-1214-basalt-ud-iq1-m-exact-nonlossy",
+  "author": "penink-WH",
+  "authorGithub": "penink-WH",
+  "modelRepo": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+  "modelFamily": "DeepSeek-V4.1-Flash-1214",
+  "modelFile": "DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt",
+  "quant": "Unsloth UD-IQ1_M",
+  "engine": "Basalt/Lapilli",
+  "engineVersion": "Lapilli v0.18.0-v100.1 + ppc64le/POWER9 port",
+  "launchCommand": "/usr/bin/numactl --interleave=0,8 --cpunodebind=0,8 /home/basalt-env/env/bin/python -m serve.server --model /home/dsv41-1214/DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt --alias deepseek-v4.1-flash-1214-abl --host 0.0.0.0 --port 47832 --engine-bin /home/lapilli-v018-src/bin/basalt --vision-exe /home/lapilli-v018-src/bin/basalt-vision --gpu 0,1,2,3,4,5 --gpu-mode peer --max-context 262144 --vision dynamic --reasoning-effort low --reasoning-budget-tokens 8192 --temperature 0.5 --max-running 1 --peer-reserve-mib 128 --kv fp16 --exp dspark_moe_grouped=1 --no-update-check",
+  "gpuClass": "6x Tesla V100-SXM2-16GB (96 GB total)",
+  "gpuPriceKey": "Tesla V100-SXM2-16GB",
+  "mode": "bare_metal",
+  "kvCache": "fp8+fp4",
+  "speculative": "DSpark, verify window up to 8",
+  "maxContext": "262144",
+  "authorNote": "IBM POWER9 AC922 ppc64le port of Lapilli/Basalt; 6x V100 peer mode with NUMA interleave; CUDA 12.4.131. EXACT/LOSSLESS routing (no --route-prior/--route-tail-skip); non-lossy flags: --max-running 1 --peer-reserve-mib 128 --kv fp16 --exp dspark_moe_grouped=1"
+}

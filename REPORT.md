@@ -190,6 +190,7 @@ The earlier AC922 (POWER9 + V100) deployment work that preceded this port also r
 | Config (on top of v0.18) | c=1 median (reps) | c=4 / c=8 agg | prefill 8K / 32K | Quality gate |
 |---|---:|---:|---:|---|
 | exact, `--max-running 1` | 56.32 (55.62 / 56.32 / 58.94) | 32.74 / 34.00 | 857.5 / 1075.3 | 19/20 L1_PROD |
+| exact + `--peer-reserve-mib 128 --kv fp16 --exp dspark_moe_grouped=1` | **60.82 (59.04 / 62.08 / 60.82)** | 35.02 / 36.19 | 882.0 / 1104.8 | 19/20 L1_PROD |
 | + `--route-prior 0.1` | 62.68 (59.78 / 62.81 / 62.68) | 34.24 / 35.43 | 860.0 / 1072.5 | 20/20 L1_PROD |
 | + `--route-tail-skip 3` | 63.95 (63.55 / 66.84 / 63.95) | 34.82 / 36.57 | 860.6 / 1075.9 | 20/20 L1_PROD |
 | **+ `--peer-reserve-mib 128 --kv fp16 --exp dspark_moe_grouped=1`** | **69.81 (69.81 / 64.22 / 70.10)** | **36.23 / 37.67** | **882.4 / 1103.0** | **20/20 L1_PROD** |
@@ -197,6 +198,7 @@ The earlier AC922 (POWER9 + V100) deployment work that preceded this port also r
   Peak VRAM 88,111 MiB, mean GPU power 576.5 W. Launch flags:
   `--max-running 1 --route-prior 0.1 --route-tail-skip 3 --peer-reserve-mib 128 --kv fp16 --exp dspark_moe_grouped=1 --no-update-check`.
   `--peer-reserve-mib 128` raises GPU-resident experts per layer from 185 to 192 (RAM tier 199→192); `--kv fp16` uses a 0.80 GiB unrounded cache; `--exp dspark_moe_grouped=1` groups the DSpark drafter's experts. All three are exact flags (no output change).
+- **Exact + non-lossy flags isolated (2026-12-31, chris83-dev v0.19 ablation)**: `--max-running 1 --peer-reserve-mib 128 --kv fp16 --exp dspark_moe_grouped=1` without routing changes gives c=1 **60.82 tok/s** (59.04 / 62.08 / 60.82), c=4 35.02 / c=8 36.19, prefill 8K 882.0 / 32K 1104.8, quality gate 19/20 L1_PROD (same `incident` miss: reply `outage_minutes:17` differed from expected). That is +8.0% over exact 56.32 from exact flags alone; the two lossy routing flags add the remaining +14.8% to 69.81. Receipt: `benchmarks/gpuranked-exact-nonlossy-v018-receipt.json`.
 - **Lossy disclosure**: `--route-prior 0.1` and `--route-tail-skip 3` change expert routing. Basalt's DeepSeek 1214 reference numbers (`docs/precision/deepseek41.md`): route-prior 0.1 KLD 0.2800→0.2847, top-1 83.77→83.68%; tail-skip 3 KLD 0.2799→0.2865. GPURanked quality gate passed 20/20 on every run; exact single-stream is 56.32 tok/s on v0.18 (52.92 on the v0.17 PR #2 receipt). The v0.17 GPURanked PR #2 receipt remains the exact submission.
 - **Negative results** (`experiments/README.md`, patches kept):
   - `cudaHostAlloc` instead of pageable+`cudaHostRegister` (`experiments/ram-hostalloc-experiment.patch`): 63.8 GiB pinned through host VMM, pooled 57.5 tok/s vs 56.3–58.9 — no gain.

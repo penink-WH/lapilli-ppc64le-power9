@@ -262,5 +262,42 @@
     },
     "launchCommand": "/usr/bin/numactl --interleave=0,8 --cpunodebind=0,8 /home/basalt-env/env/bin/python -m serve.server --model /home/dsv41-1214/DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt --alias deepseek-v4.1-flash-1214-abl --host 0.0.0.0 --port 47832 --engine-bin /home/lapilli-v018-numa-src/bin/basalt --vision-exe /home/lapilli-v018-numa-src/bin/basalt-vision --gpu 0,1,2,3,4,5 --gpu-mode peer --max-context 262144 --vision dynamic --reasoning-effort low --reasoning-budget-tokens 8192 --temperature 0.5 --max-running 1 --route-prior 0.1 --route-tail-skip 3 --peer-reserve-mib 128 --kv fp16 --exp dspark_moe_grouped=1 --no-update-check",
     "authorNote": "IBM POWER9 AC922 ppc64le port of Lapilli/Basalt; 6x V100 peer mode with NUMA interleave; CUDA 12.4.131. LOSSY: --route-prior 0.1 --route-tail-skip 3 change expert routing. Lossless/unrounded flags: --peer-reserve-mib 128 --kv fp16 --exp dspark_moe_grouped=1 Env BASALT_NUMA_ISLANDS=1 (per-island NUMA RAM tier; ppc64le patch)."
+  },
+  {
+    "name": "v0.18_exact_nonlossy_flags",
+    "receipt": "gpuranked-exact-nonlossy-v018-receipt.json",
+    "note": "exact v0.18 + --max-running 1 --peer-reserve-mib 128 --kv fp16 --exp dspark_moe_grouped=1 (no --route-prior/--route-tail-skip); requested by chris83-dev v0.19 ablation",
+    "metrics": {
+      "c1_decode_tok_s": 60.819,
+      "c1_e2e_tok_s": 46.654,
+      "c4_agg_decode_tok_s": 35.022,
+      "c4_agg_e2e_tok_s": 33.831,
+      "c8_agg_decode_tok_s": 36.187,
+      "c8_agg_e2e_tok_s": 35.679,
+      "prefill_8k_tok_s": 881.959,
+      "ttft_8k_ms": 9184.097,
+      "prefill_32k_tok_s": 1104.781,
+      "prefill_128k_tok_s": null,
+      "mean_power_w": 577.899,
+      "peak_power_w": 759.22,
+      "peak_vram_mib": 88092.0,
+      "c1_tok_s_per_watt": 0.108,
+      "c8_tok_s_per_watt": 0.062
+    },
+    "c1_repetitions_tok_s": [
+      59.04,
+      62.08,
+      60.82
+    ],
+    "quality": {
+      "tier": "L1_PROD",
+      "passed": 19,
+      "total": 20
+    },
+    "missed": [
+      "incident (outage_minutes=17 vs expected)"
+    ],
+    "launchCommand": "/usr/bin/numactl --interleave=0,8 --cpunodebind=0,8 /home/basalt-env/env/bin/python -m serve.server --model /home/dsv41-1214/DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt --alias deepseek-v4.1-flash-1214-abl --host 0.0.0.0 --port 47832 --engine-bin /home/lapilli-v018-src/bin/basalt --vision-exe /home/lapilli-v018-src/bin/basalt-vision --gpu 0,1,2,3,4,5 --gpu-mode peer --max-context 262144 --vision dynamic --reasoning-effort low --reasoning-budget-tokens 8192 --temperature 0.5 --max-running 1 --peer-reserve-mib 128 --kv fp16 --exp dspark_moe_grouped=1 --no-update-check",
+    "authorNote": "IBM POWER9 AC922 ppc64le port of Lapilli/Basalt; 6x V100 peer mode with NUMA interleave; CUDA 12.4.131. EXACT/LOSSLESS routing (no --route-prior/--route-tail-skip); non-lossy flags: --max-running 1 --peer-reserve-mib 128 --kv fp16 --exp dspark_moe_grouped=1"
   }
 ]
