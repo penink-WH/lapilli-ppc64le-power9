@@ -85,8 +85,7 @@ Lapilli **v0.18.0-v100.1** (Basalt 0.11.0) was rebased onto the ppc64le port and
   DSpark drafter's experts; peak VRAM 88,111 MiB, mean power 576.5 W).
 - **Exact + non-lossy flags isolated (2026-12-31, chris83 v0.19 ablation):** the three exact flags alone (`--peer-reserve-mib 128 --kv fp16 --exp dspark_moe_grouped=1`, no routing changes) lift exact v0.18 c1 **56.32 → 60.82 tok/s (+8.0%)**, c4 32.74→35.02, c8 34.00→36.19, prefill 8K 857.5→882.0, 32K 1075.3→1104.8, quality gate **19/20 L1_PROD** (same `incident` miss as plain exact). The remaining gap to 69.81 is the two disclosed lossy routing flags (+14.8%).
 - **Lossy disclosure:** `--route-prior 0.1` + `--route-tail-skip 3` change expert routing. Basalt's own DeepSeek
-  1214 measurements (RTX 5090 reference, `docs/precision/deepseek41.md`): `--route-prior 0.1` KLD 0.2800→0.2847,
-  top-1 83.77→83.68%; `--route-tail-skip 3` KLD 0.2799→0.2865; these are small but real. The 20-case GPURanked gate
+  1214 measurements (RTX 5090 reference, `docs/precision/deepseek41.md`): `--route-prior 0.1` KLD 0.2803→0.2824, top-1 83.84→83.87%; `--route-tail-skip 3` KLD 0.2803→0.2865 (+0.0062), top-1 83.84→83.70%; no reference row for 0.1+3 together. Small but real. The 20-case GPURanked gate
   passed 20/20; exact single-stream on v0.18 is 56.32 tok/s (v0.17 receipt 52.92).
 - **Negative results kept in [experiments/](experiments/README.md):** `cudaHostAlloc` RAM tier (no gain),
   NVLink2 P2P via `BASALT_PEER_NO_P2P=0` (30/30 ordered pairs verified on AC922 — P2P is correct here — but no c1
